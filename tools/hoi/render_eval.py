@@ -21,6 +21,8 @@ against the simulator's body positions. On a Linux node without a GPU it renders
 with Mesa's llvmpipe (``MUJOCO_GL=egl``, about 0.9 s per frame on 4 cores);
 ``RENDER_FONT`` names a font with CJK glyphs where the system has none, and
 ``--jobs N --shard k`` renders one of N shards (e.g. one Slurm array task each).
+``--layout overlay`` renders the overlay panel alone at 1280x720 under a short
+header (title, verdicts, time), without the error curves.
 
   python tools/hoi/render_eval.py rollout --train-lib LIB --eval-lib EVAL --run-dir logs/... \
       --wandb-run entity/project/run_id --out DIR                       # cluster, GPU
@@ -296,6 +298,8 @@ def bundle(args) -> None:
 
 PANEL_W, PANEL_H, HEAD, FOOT, CHART_H, FPS_TOL = 640, 480, 100, 46, 114, 1e-6
 CANVAS = (3 * PANEL_W, HEAD + PANEL_H + FOOT + CHART_H + 12)
+OVERLAY_W, OVERLAY_H, OVERLAY_HEAD = 1280, 720, 72
+"""``--layout overlay``: the overlay panel alone, larger, under a two-line header."""
 BG, TEXT, DIM, GRID = "#101b2b", "#d5e3f2", "#9eb3c8", "#36485b"
 OK_C, BAD_C = "#70ecae", "#ffaaa4"
 TITLES = (
@@ -345,13 +349,14 @@ def _robot_spec(urdf: Path):
   return spec, assets
 
 
-def build_scene(urdf: Path, object_obj: Path):
-  """Ground, lights, and a simulated plus a reference copy of robot and object."""
+def build_scene(urdf: Path, object_obj: Path, width: int = PANEL_W, height: int = PANEL_H):
+  """Ground, lights, and a simulated plus a reference copy of robot and object,
+  rendering offscreen at up to ``width`` x ``height``."""
   import mujoco
 
   spec = mujoco.MjSpec()
   spec.option.gravity = (0, 0, 0)
-  spec.visual.global_.offwidth, spec.visual.global_.offheight = PANEL_W, PANEL_H
+  spec.visual.global_.offwidth, spec.visual.global_.offheight = width, height
   spec.visual.quality.offsamples = 4
   hl = spec.visual.headlight
   hl.ambient, hl.diffuse, hl.specular = (0.5,) * 3, (0.7,) * 3, (0.15,) * 3
@@ -496,12 +501,18 @@ def render_clip(
   total: int,
   label: str,
   out: Path,
+  layout: str = "three",
 ) -> dict:
+  """Render one clip: three panels with live errors and error curves, or with
+  ``layout="overlay"`` the overlay panel alone at OVERLAY_W x OVERLAY_H."""
   import mujoco
   from PIL import Image, ImageDraw
 
+  overlay = layout == "overlay"
+  pw, ph = (OVERLAY_W, OVERLAY_H) if overlay else (PANEL_W, PANEL_H)
+  canvas = (OVERLAY_W, OVERLAY_HEAD + OVERLAY_H) if overlay else CANVAS
   z = dict(np.load(bundle_dir / "clips" / f"{clip['name']}.npz"))
-  model = build_scene(urdf, bundle_dir / "objects" / f"{clip['type']}.obj")
+  model = build_scene(urdf, bundle_dir / "objects" / f"{clip['type']}.obj", pw, ph)
   data = mujoco.MjData(model)
   n, dt = len(z["body_err_m"]), float(z["dt"])
 
@@ -537,7 +548,7 @@ def render_clip(
     opt.geomgroup[:] = 0
     opt.geomgroup[list(groups)] = 1
     options[key] = opt
-  renderer = mujoco.Renderer(model, height=PANEL_H, width=PANEL_W)
+  renderer = mujoco.Renderer(model, height=ph, width=pw)
   fonts = _fonts()
   strip, boxes = _charts(z, clip, fonts)
   ok = clip["body_and_object_pose_pass"]
@@ -564,7 +575,7 @@ def render_clip(
     (s for s in (28, 24, 20) if fonts[s].getlength(head) <= CANVAS[0] - 54 - right_w), 18
   )
   ff = subprocess.Popen(
-    ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{CANVAS[0]}x{CANVAS[1]}",
+    ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{canvas[0]}x{canvas[1]}",
      "-r", f"{1 / dt:g}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "20",
      "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)],
     stdin=subprocess.PIPE,
@@ -585,6 +596,13 @@ def render_clip(
         )
       cam.lookat[:], cam.distance = centre[i], float(dist[i])
       contact = z["ref_hand_contact"][i]
+      if overlay:
+        frame = _overlay_frame(model, data, renderer, cam, options["overlay"], ref_geoms, ref_rgba, hand_geoms,
+                               contact, head, verdicts, ok, label, float(z["ref_time_s"][i]), t_end, dt, fonts)  # fmt: skip
+        ff.stdin.write(np.asarray(frame).tobytes())
+        if i in (0, n // 2, n - 1):
+          frame.save(out.with_name(f"{out.stem}_{i:04d}.jpg"), quality=92)
+        continue
       frame = Image.new("RGB", CANVAS, BG)
       for col, key in enumerate(("sim", "overlay", "ref")):
         rgba = ref_rgba.copy()
@@ -642,6 +660,41 @@ def render_clip(
   return {"video": out.name, "frames": n, "fk_max_error_m": fk_err}
 
 
+def _overlay_frame(model, data, renderer, cam, option, ref_geoms, ref_rgba, hand_geoms, contact, head, verdicts, ok,
+                   label, t, t_end, dt, fonts):  # fmt: skip
+  """One ``--layout overlay`` frame: the simulated robot and object with the reference
+  as a green ghost (its hands red while it labels contact), under the clip's title,
+  verdicts and time."""
+  from PIL import Image, ImageDraw
+
+  rgba = ref_rgba.copy()
+  rgba[:, 3] = REF_GHOST_ALPHA
+  model.geom_rgba[ref_geoms] = rgba
+  for s in (0, 1):
+    if contact[s]:
+      model.geom_rgba[hand_geoms[s], :3] = CONTACT_RGBA
+  renderer.update_scene(data, camera=cam, scene_option=option)
+  frame = Image.new("RGB", (OVERLAY_W, OVERLAY_HEAD + OVERLAY_H), BG)
+  frame.paste(Image.fromarray(renderer.render()), (0, OVERLAY_HEAD))
+  draw = ImageDraw.Draw(frame)
+  # Line 1: title left; the checkpoint (the label's first part) and the time right.
+  right = "   |   ".join(filter(None, (label.split(" | ")[0], f"{t:.2f} / {t_end:.2f} s")))
+  room = OVERLAY_W - 48 - fonts[18].getlength(right)
+  size = next((s for s in (24, 20, 18, 16) if fonts[s].getlength(head) <= room), 14)
+  draw.text((16, 8 + (24 - size) // 2), head, font=fonts[size], fill="#eff6ff")
+  draw.text((OVERLAY_W - 16 - draw.textlength(right, font=fonts[18]), 10), right, font=fonts[18], fill=TEXT)
+  # Line 2: verdicts left, the colour legend right (shortened if they would meet).
+  draw.text((16, 42), verdicts, font=fonts[16], fill=OK_C if ok else BAD_C)
+  room = OVERLAY_W - 64 - draw.textlength(verdicts, font=fonts[16])
+  legend = next(
+    (s for s in (f"green = reference   |   red hands = reference in contact   |   {1 / dt:g} fps",
+                 "green = reference   |   red hands = reference in contact", "green = reference")
+     if draw.textlength(s, font=fonts[14]) <= room), "",
+  )  # fmt: skip
+  draw.text((OVERLAY_W - 16 - draw.textlength(legend, font=fonts[14]), 44), legend, font=fonts[14], fill=DIM)
+  return frame
+
+
 def render(args) -> None:
   bundle_dir, out = Path(args.bundle), Path(args.videos)
   out.mkdir(parents=True, exist_ok=True)
@@ -650,7 +703,7 @@ def render(args) -> None:
   if args.jobs > 1 and args.shard is None:
     procs = [
       subprocess.Popen([sys.executable, __file__, "render", "--bundle", args.bundle, "--videos", args.videos,
-                        "--urdf", args.urdf, "--shard", str(k), "--jobs", str(args.jobs)])
+                        "--urdf", args.urdf, "--shard", str(k), "--jobs", str(args.jobs), "--layout", args.layout])
       for k in range(args.jobs)
     ]  # fmt: skip
     if any(p.wait() for p in procs):
@@ -670,6 +723,7 @@ def render(args) -> None:
       len(clips),
       meta.get("label", ""),
       out / f"{clip['name']}.mp4",
+      args.layout,
     )
     row = {**clip, **done, "order": k, "render_s": time.time() - t0}
     if row["fk_max_error_m"] > args.fk_tol:
@@ -773,6 +827,10 @@ def main() -> None:
   v.add_argument(
     "--fk-tol", type=float, default=0.005, help="max body position mismatch (m)"
   )
+  v.add_argument(
+    "--layout", choices=("three", "overlay"), default="three",
+    help="three panels with error curves, or the overlay panel alone at 1280x720",
+  )  # fmt: skip
   args = ap.parse_args()
   {"rollout": rollout, "bundle": bundle, "render": render}[args.cmd](args)
 
