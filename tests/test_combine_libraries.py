@@ -21,7 +21,7 @@ def library(root: Path, prefix: str, offset: float) -> Path:
   names = [f"{prefix}{i}" for i in range(len(CLIP_LENGTHS))]
   (root / "motion_names.json").write_text(json.dumps(names))
   (root / "joint_names.json").write_text(json.dumps(["j0", "j1"]))
-  (root / "hoi" / "clips.json").write_text(json.dumps([{"name": n, "frames": f} for n, f in zip(names, CLIP_LENGTHS)]))
+  (root / "hoi" / "clips.json").write_text(json.dumps([{"name": n, "frames": f} for n, f in zip(names, CLIP_LENGTHS, strict=True)]))
   total = sum(CLIP_LENGTHS)
   np.save(root / "root_pos_w.npy", offset + np.arange(total * 3, dtype=np.float32).reshape(total, 3))
   return root
@@ -65,6 +65,55 @@ def test_combine_with_splits_and_exclusion(tmp_path, monkeypatch):
   assert (out / "hoi" / "objects" / "largebox" / "sdf.npz").exists()
   manifest = json.loads((out / "build_manifest.json").read_text())
   assert manifest["excluded"] == ["a1"] and manifest["clips"] == 5
+
+
+def test_cut_start_drops_first_frames_and_renames(tmp_path, monkeypatch):
+  a = library(tmp_path / "a", "a", 0.0)
+  hoi = a / "hoi"
+  total = sum(CLIP_LENGTHS)
+  inter = np.zeros(total, bool)
+  inter[:30] = True  # all in clip a0's first 30 frames
+  np.save(hoi / "ref_intersection.npy", inter)
+  np.save(hoi / "foot_contact.npy", np.zeros((total, 2), np.int8))
+  clips = json.loads((hoi / "clips.json").read_text())
+  clips[0] |= {"span": [5, 5 + CLIP_LENGTHS[0]], "ref_intersection_frac": 0.25, "foot_contact_frames": 0}
+  (hoi / "clips.json").write_text(json.dumps(clips))
+  out = tmp_path / "out"
+  run(monkeypatch, "--lib", str(a), "--cut-start", "a0=20", "--cut-start", "a2=10", "--out", str(out))
+  assert json.loads((out / "motion_names.json").read_text()) == ["a0#0", "a1", "a2#0"]
+  lengths = [CLIP_LENGTHS[0] - 20, CLIP_LENGTHS[1], CLIP_LENGTHS[2] - 10]
+  ends = np.load(out / "motion_ends.npy")
+  assert ends.tolist() == np.cumsum(lengths).tolist()
+  src = np.load(a / "root_pos_w.npy")
+  src_starts = np.r_[0, np.cumsum(CLIP_LENGTHS)[:-1]]
+  root = np.load(out / "root_pos_w.npy")
+  for k, cut in enumerate((20, 0, 10)):
+    s = 0 if k == 0 else ends[k - 1]
+    np.testing.assert_array_equal(root[s : ends[k]], src[src_starts[k] + cut : src_starts[k] + CLIP_LENGTHS[k]])
+  out_clips = json.loads((out / "hoi" / "clips.json").read_text())
+  assert out_clips[0] == clips[0] | {
+    "name": "a0#0", "frames": lengths[0], "trimmed": True, "cut_start": 20, "span": [25, 5 + CLIP_LENGTHS[0]],
+    "ref_intersection_frac": round(10 / lengths[0], 3), "foot_contact_frames": 0,
+  }  # fmt: skip
+  assert out_clips[1] == clips[1] and out_clips[2]["cut_start"] == 10
+  variants = json.loads((out / "hoi" / "variants.json").read_text())["variants"]
+  assert sum(v["frames"] for v in variants) == ends[-1]
+  assert json.loads((out / "build_manifest.json").read_text())["cut_start"] == {"a0#0": 20, "a2#0": 10}
+
+
+def test_cut_start_refuses_bad_cuts(tmp_path, monkeypatch):
+  a = library(tmp_path / "a", "a", 0.0)
+  for k, (argv, message) in enumerate((
+    (["--cut-start", f"a2={CLIP_LENGTHS[2] - 1}"], "leaves 1 of"),
+    (["--cut-start", "a9=5"], "names no clip"),
+    (["--cut-start", "a1=5", "--cut-start", "a1=6"], None),
+  )):
+    monkeypatch.setattr(sys, "argv", ["x", "--lib", str(a), *argv, "--out", str(tmp_path / f"o{k}")])
+    with pytest.raises(SystemExit, match=message):
+      combine_libraries.main()
+  with pytest.raises(Exception, match="FRAME >= 1"):
+    combine_libraries.parse_cut("a0=0")
+  assert combine_libraries.parse_cut("ultra:clip#0=17") == ("ultra:clip#0", 17)
 
 
 def test_piece_names_are_not_comments(tmp_path):
