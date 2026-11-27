@@ -379,6 +379,28 @@ class TestEvalScoring:
     assert out["foot/phc_pass_rate"] == 0.0 and out["hand/clips"] == 2
     assert out["all/body_err_m/mean"] == pytest.approx(1 / 3)
     assert out["foot/first_fail_s"] == pytest.approx(0.0)
+    assert "all/unscored_clips" not in out
+
+  def test_unscored_clips_are_left_out_of_rates_and_means(self):
+    from supermimic.hoi.evaluate import score_clip, summarize, unscored_clip
+
+    good = score_clip(_series(50), np.arange(50) * self.DT, self.DT, False)
+    none = unscored_clip()
+    assert not none["scored"] and none["body_and_object_pose_pass"] is None
+    assert none["body_err_m/mean"] is None and none["seconds"] == 0.0
+    clips = [
+      {"type": "largebox", "kind": "hand", **good},
+      {"type": "largebox", "kind": "hand", **none},
+      {"type": "whitechair", "kind": "foot", **none},
+    ]
+    out = summarize(clips)
+    assert out["all/clips"] == 3 and out["all/unscored_clips"] == 2
+    assert out["all/body_and_object_pose_pass_rate"] == 1.0
+    assert out["all/body_err_m/mean"] == 0.0
+    assert out["largebox/unscored_clips"] == 1 and out["largebox/phc_pass_rate"] == 1.0
+    # A group with no scored clip reports only its counts.
+    assert out["whitechair/clips"] == 1 and out["whitechair/unscored_clips"] == 1
+    assert not [k for k in out if k.startswith("whitechair/") and k.endswith(("_rate", "/mean"))]
 
 
 def test_eval_env_cfg_is_nominal_and_unbounded(tmp_path):
@@ -390,6 +412,8 @@ def test_eval_env_cfg_is_nominal_and_unbounded(tmp_path):
     set(cfg.terminations) <= set(KEEP_TERMINATIONS)
     and "bad_object" not in cfg.terminations
   )
+  # HoiEvaluator.run reads it to tell a diverged world (reset within the step) from one that ended.
+  assert "nonfinite_state" in cfg.terminations
   assert not {"foot_friction", "base_com", "encoder_bias"} & set(cfg.events)
   assert cfg.events["object_variant"].params["mass_scale_range"] == (1.0, 1.0)
   cmd = cfg.commands["motion"]

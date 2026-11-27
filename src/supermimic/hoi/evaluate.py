@@ -1,8 +1,10 @@
 """Protected evaluation of the HOI teacher, in the training process.
 
-A second, small env plays every held-out clip once from its start (world i plays
-clip i) with the EMA actor, nominal physics (no domain randomization, nominal
-object mass), no reset noise and no early terminations, seed 42. Each clip gets:
+A second, small env plays every held-out clip once (world i plays clip i) with
+the EMA actor, nominal physics (no domain randomization, nominal object mass),
+no reset noise and no early terminations, seed 42. A clip starts at its first
+allowed start frame: frame 0 unless the reference sinks the robot into the object
+there (``HoiMotionCommandCfg.start_penetration``). Each clip gets:
 
   phc_pass                   the mean distance of the robot's bodies to the
                              reference is <= 0.5 m in every frame
@@ -16,7 +18,13 @@ object mass), no reset noise and no early terminations, seed 42. Each clip gets:
 plus mean / p95 / max / final of the body, hand, object, joint and actuator
 diagnostics, and the reference time of the first failure. ``run()`` returns
 them as ``Eval/<group>/<stat>`` for W&B, groups ``all``, each object type and
-``hand`` / ``foot`` clips, plus a per-clip table.
+``hand`` / ``foot`` clips, plus a per-clip table with each clip's start frame
+and number of scored frames.
+
+A clip whose only allowed start is its second-to-last frame ends before any frame
+is scored. It is unscored: no verdicts or diagnostics, left out of every rate and
+mean, and counted in ``<group>/unscored_clips``. A clip that diverges counts as
+failed and fallen, also when that happens at the first step.
 """
 
 from __future__ import annotations
@@ -102,6 +110,7 @@ def score_clip(series: dict[str, np.ndarray], ref_time_s: np.ndarray, dt: float,
   obj_at = _runs_at_least(off, int(math.floor(OBJECT_FAIL_S / dt + 1e-9)) + 1)  # longer than 0.3 s
   fall_at = _runs_at_least(series["pelvis_drop_m"] > FALL_DROP_M, int(math.ceil(FALL_S / dt - 1e-9)))
   out = {
+    "scored": True,
     "phc_pass": phc_at is None and not diverged,
     "object_pose_pass": obj_at is None and not diverged,
     "fell": fall_at is not None or diverged,
@@ -119,21 +128,39 @@ def score_clip(series: dict[str, np.ndarray], ref_time_s: np.ndarray, dt: float,
   return out
 
 
+def unscored_clip() -> dict:
+  """Verdicts and diagnostics of a clip that ended before any frame was scored: none."""
+  out = {
+    "scored": False, "phc_pass": None, "object_pose_pass": None, "body_and_object_pose_pass": None,
+    "fell": None, "diverged": False, "seconds": 0.0, "first_fail_s": None, "fall_s": None,
+  }  # fmt: skip
+  for name in DIAGNOSTICS:
+    out |= {f"{name}/{s}": None for s in ("mean", "p95", "max", "final")}
+  return out
+
+
 def summarize(clips: list[dict]) -> dict[str, float]:
-  """``<group>/<stat>`` over clips: pass and fall rates, mean first-failure
-  time of the clips that failed, and the clip mean of every diagnostic."""
+  """``<group>/<stat>`` over the scored clips: pass and fall rates, mean
+  first-failure time of the clips that failed, and the clip mean of every
+  diagnostic. ``<group>/clips`` counts every clip, ``<group>/unscored_clips``
+  (only when there are any) the ones left out."""
   groups: dict[str, list[dict]] = {"all": clips}
   for c in clips:
     groups.setdefault(c["type"], []).append(c)
     groups.setdefault(c["kind"], []).append(c)
   out: dict[str, float] = {}
-  for g, cs in groups.items():
+  for g, all_cs in groups.items():
+    out[f"{g}/clips"] = float(len(all_cs))
+    cs = [c for c in all_cs if c["scored"]]
+    if len(cs) < len(all_cs):
+      out[f"{g}/unscored_clips"] = float(len(all_cs) - len(cs))
+    if not cs:
+      continue
     for k in ("phc_pass", "object_pose_pass", "body_and_object_pose_pass", "fell"):
       out[f"{g}/{k}_rate"] = float(np.mean([c[k] for c in cs]))
     failed = [c["first_fail_s"] for c in cs if c["first_fail_s"] is not None]
     if failed:
       out[f"{g}/first_fail_s"] = float(np.mean(failed))
-    out[f"{g}/clips"] = float(len(cs))
     for name in DIAGNOSTICS:
       for s in ("mean", "p95", "max", "final"):
         out[f"{g}/{name}/{s}"] = float(np.mean([c[f"{name}/{s}"] for c in cs]))
@@ -192,6 +219,9 @@ class HoiEvaluator:
     self.dt = raw.step_dt
     starts = np.r_[0, ends[:-1]]
     self.clip_frame0 = torch.as_tensor(starts, device=device)
+    # Where the reset puts each clip (its first allowed start frame), from the clip's frame 0.
+    lib = self.cmd.lib
+    self.start_frame = (lib.bin_start[lib.clip_first_bin] - self.clip_frame0).cpu().numpy()
     self.max_steps = int((ends - starts).max()) + 2
     self.meta = self._clip_meta(library, len(ends))
 
@@ -225,6 +255,7 @@ class HoiEvaluator:
 
     env, raw, cmd, rep = self.env, self.env.unwrapped, self.cmd, self.rep
     robot, obj = raw.scene["robot"], cmd.object
+    tm = raw.termination_manager
     actor = self._actor()
     actor.eval()
     ctx_cols = rep.context_columns
@@ -247,6 +278,10 @@ class HoiEvaluator:
       )
       obs, _, dones, _ = env.step(actor(td))
       finite = torch.isfinite(robot.data.root_link_pos_w).all(-1) & torch.isfinite(obj.data.root_link_pos_w).all(-1)
+      # A world whose state went non-finite ends with nonfinite_state and is reset within
+      # the step, so its state reads finite again here; the term still says what happened.
+      if "nonfinite_state" in tm.active_terms:
+        finite &= ~tm.get_term("nonfinite_state").bool()
       diverged |= active & ~finite
       valid = active & ~dones.bool() & finite  # a world that just ended was already reset
       self._record(rec, valid, robot, obj, origins)
@@ -286,16 +321,20 @@ class HoiEvaluator:
     clips = []
     for c, meta in enumerate(self.meta):
       m = valid[:, c]
-      if not m.any():  # diverged on the first step
-        series = {k: np.full(1, np.inf if k != "action_saturation" else 1.0) for k in (*DIAGNOSTICS, "pelvis_drop_m")}
-        ref_t = np.zeros(1)
-      else:
+      info = {**meta, "start_frame": int(self.start_frame[c]), "scored_frames": int(m.sum())}
+      if m.any():
         series = {k: arrays[k][m, c] for k in (*DIAGNOSTICS, "pelvis_drop_m")}
         ref_t = arrays["ref_time_s"][m, c]
-      clips.append({**meta, **score_clip(series, ref_t, self.dt, bool(diverged[c]))})
+        clips.append({**info, **score_clip(series, ref_t, self.dt, bool(diverged[c]))})
+      elif diverged[c]:  # diverged on the first step: failed, errors unbounded
+        series = {k: np.full(1, np.inf if k != "action_saturation" else 1.0) for k in (*DIAGNOSTICS, "pelvis_drop_m")}
+        clips.append({**info, **score_clip(series, np.zeros(1), self.dt, True), "seconds": 0.0})
+      else:  # ended (motion_end) before its first scored frame
+        clips.append({**info, **unscored_clip()})
     out = {f"Eval/{k}": v for k, v in summarize(clips).items()}
-    cols = ["clip", "type", "kind", "seconds", "phc_pass", "object_pose_pass", "body_and_object_pose_pass",
-            "fell", "first_fail_s", "fall_s", "body_err_m/mean", "object_pos_err_m/mean", "object_ori_err_deg/mean",
-            "left_hand_err_m/mean", "right_hand_err_m/mean", "joint_rmse_rad/mean", "action_saturation/mean"]
+    cols = ["clip", "type", "kind", "start_frame", "scored_frames", "seconds", "scored", "phc_pass",
+            "object_pose_pass", "body_and_object_pose_pass", "fell", "first_fail_s", "fall_s", "body_err_m/mean",
+            "object_pos_err_m/mean", "object_ori_err_deg/mean", "left_hand_err_m/mean", "right_hand_err_m/mean",
+            "joint_rmse_rad/mean", "action_saturation/mean"]
     out["Eval/clips_table"] = wandb.Table(columns=cols, data=[[c[k] for k in cols] for c in clips])
     return out

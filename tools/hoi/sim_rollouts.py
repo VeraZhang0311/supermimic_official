@@ -566,7 +566,12 @@ def main() -> None:
     }
     file = info["package_file"]
     first_fail = verdict["first_fail_s"]
+    if verdict["start_frame"] != start_frame:
+      raise ValueError(f"world {c}: the eval reports start frame {verdict['start_frame']}, not {start_frame}")
+    # An unscored clip (it ended before its first scored frame) has no verdicts: its pass
+    # and fall fields are False and it is not counted as failed.
     meta = {
+      "scored": bool(verdict["scored"]),
       "body_and_object_pose_pass": bool(verdict["body_and_object_pose_pass"]),
       "phc_pass": bool(verdict["phc_pass"]),
       "object_pose_pass": bool(verdict["object_pose_pass"]),
@@ -578,7 +583,7 @@ def main() -> None:
       out / file,
       **p,
       **{k: np.asarray(v) for k, v in meta.items()},
-      failed=np.asarray(not meta["body_and_object_pose_pass"]),
+      failed=np.asarray(meta["scored"] and not meta["body_and_object_pose_pass"]),
       object_type=var.type,
       object_collision=var.name,
       object_mass=np.float32(var.mass),
@@ -601,7 +606,8 @@ def main() -> None:
         "ref_frames": int(ends[c] - starts[c]),
         "start_frame": start_frame,
         "sim_frames": n + 1,
-        "failed": int(not meta["body_and_object_pose_pass"]),
+        "scored": int(meta["scored"]),
+        "failed": int(meta["scored"] and not meta["body_and_object_pose_pass"]),
         "body_and_object_pose_pass": int(meta["body_and_object_pose_pass"]),
         "phc_pass": int(meta["phc_pass"]),
         "object_pose_pass": int(meta["object_pose_pass"]),
@@ -609,7 +615,7 @@ def main() -> None:
         "diverged": int(meta["diverged"]),
         "first_fail_s": "" if first_fail is None else round(float(first_fail), 2),
         **{
-          k.replace("/", "_"): round(float(verdict[k]), 5)
+          k.replace("/", "_"): "" if verdict[k] is None else round(float(verdict[k]), 5)
           for k in (
             "body_err_m/mean",
             "object_pos_err_m/mean",
@@ -682,16 +688,17 @@ def main() -> None:
   scal = {k: v for k, v in row.items() if k != "Eval/clips_table"}
   (out / "eval_scalars.json").write_text(json.dumps(scal, indent=1))
   by_split = defaultdict(list)
-  for r in rows:
+  scored_rows = [r for r in rows if r["scored"]]
+  for r in scored_rows:
     by_split[r["split"]].append(r["body_and_object_pose_pass"])
   print(
     "[done] "
     + ", ".join(f"{s}: {sum(v)}/{len(v)} pass" for s, v in sorted(by_split.items()))
-    + f"; {sum(1 - r['body_and_object_pose_pass'] for r in rows)} failed; saved {out}",
+    + f"; {sum(r['failed'] for r in rows)} failed, {len(rows) - len(scored_rows)} unscored; saved {out}",
     flush=True,
   )
   assert math.isclose(
-    sum(r["body_and_object_pose_pass"] for r in rows) / len(rows),
+    sum(r["body_and_object_pose_pass"] for r in scored_rows) / len(scored_rows),
     scal["Eval/all/body_and_object_pose_pass_rate"],
   )
 

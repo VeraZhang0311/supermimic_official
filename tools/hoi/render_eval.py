@@ -169,23 +169,29 @@ def rollout(args) -> None:
 # ---------------------------------------------------------------- render
 
 
+def scored(clip: dict) -> bool:
+  """Whether the eval judged the clip; unscored clips have no frame to show (older
+  eval.json files record no ``scored`` field and have none)."""
+  return clip.get("scored", True)
+
+
 def failed(clips: list[dict]) -> list[int]:
-  """Indices of every clip that failed body_and_object_pose, grouped by type."""
+  """Indices of every scored clip that failed body_and_object_pose, grouped by type."""
   types = list(dict.fromkeys(c["type"] for c in clips))
   return sorted(
-    (i for i, c in enumerate(clips) if not c["body_and_object_pose_pass"]),
+    (i for i, c in enumerate(clips) if scored(c) and not c["body_and_object_pose_pass"]),
     key=lambda i: (types.index(clips[i]["type"]), i),
   )
 
 
 def choose(clips: list[dict], per_type: int, passes: int, seed: int) -> list[int]:
-  """Indices of ``per_type`` clips per type: ``passes`` passing, the rest failing,
-  topping up from the other group. Failing picks mix full losses (body failed
-  too) with object-only failures when both exist."""
+  """Indices of ``per_type`` scored clips per type: ``passes`` passing, the rest
+  failing, topping up from the other group. Failing picks mix full losses (body
+  failed too) with object-only failures when both exist."""
   rng = random.Random(seed)
   picked = []
   for t in sorted({c["type"] for c in clips}, key=[c["type"] for c in clips].index):
-    idx = [i for i, c in enumerate(clips) if c["type"] == t]
+    idx = [i for i, c in enumerate(clips) if c["type"] == t and scored(c)]
     ok = [i for i in idx if clips[i]["body_and_object_pose_pass"]]
     bad = [i for i in idx if not clips[i]["body_and_object_pose_pass"]]
     rng.shuffle(ok)
