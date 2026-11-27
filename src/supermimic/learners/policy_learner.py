@@ -34,6 +34,10 @@ class BpttPolicyLearnerCfg:
   ema_decay: float = -1.0
   """Decay of an EMA copy of the actor used for evaluation and export, per policy
   update; training never reads it. 0 disables; -1 = auto: 0.999 for HOI, 0 otherwise."""
+  grad_cap_k: float = 0.0
+  """Cap each imagined rollout's action-gradient norm at this many times the batch
+  median (the per-rollout cap of Dang & Edelkamp 2026, "Trust what repeats"). 0 = off:
+  the plain batch-mean gradient, computed as before."""
 
 
 @dataclass
@@ -118,16 +122,32 @@ class BpttPolicyLearner:
     return {"Policy/reward": reward} | {f"Policy/{k}": v / n for k, v in totals.items()}
 
   def _imagine(
-    self, start: TensorDict
-  ) -> tuple[torch.Tensor, torch.Tensor, list[TensorDict], TensorDict]:
+    self, start: TensorDict, offsets: bool = False
+  ) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    list[TensorDict],
+    TensorDict,
+    tuple[list[torch.Tensor], list[TensorDict]],
+  ]:
     """One imagined rollout from ``start``: its return (with gradient), the
-    actor's auxiliary loss, the detached steps for the critic and the last obs."""
+    actor's auxiliary loss, the detached steps for the critic and the last obs.
+    With ``offsets`` a zero tensor is added to every action, so that its gradient
+    is the action gradient ``dJ/da_t``, and the actor's detached inputs are kept;
+    both are returned last as ``(offsets, actor inputs)``, else empty."""
     cfg = self.cfg
     obs = self.wm_env.reset(start)
     ret, aux_loss, survival = 0.0, 0.0, 1.0
     rollout: list[TensorDict] = []
+    zs: list[torch.Tensor] = []
+    actor_inputs: list[TensorDict] = []
     for t in range(cfg.horizon):
       actions = self._rollout_actor(obs)
+      if offsets:
+        actor_inputs.append(obs.detach())
+        z = torch.zeros_like(actions, requires_grad=True)
+        zs.append(z)
+        actions = actions + z
       next_obs, reward, term_prob = self.wm_env.step(actions)
       step = {"critic": obs["critic"], "reward": reward, "done": term_prob}
       rollout.append(TensorDict(step, batch_size=reward.shape).detach())
@@ -137,24 +157,35 @@ class BpttPolicyLearner:
         survival = survival * (1 - term_prob)
       obs = next_obs
     ret = ret + self._bootstrap(obs, survival, term_prob)
-    return ret, aux_loss, rollout, obs
+    return ret, aux_loss, rollout, obs, (zs, actor_inputs)
 
   def _train_batch(self, start: TensorDict) -> dict[str, torch.Tensor]:
     """Imagine rollouts from ``start`` (in chunks) and take one actor step on
-    the batch-mean return."""
+    the batch-mean return, each rollout's gradient capped if ``grad_cap_k``."""
     cfg = self.cfg
     total = start.shape[0]
     chunks = max(1, cfg.grad_accum_chunks)
     size = -(-total // chunks)
     for optimizer in self.actor_optimizers:
       optimizer.zero_grad(set_to_none=True)
-    returns, rollouts, last_obs = [], [], []
+    capped = cfg.grad_cap_k > 0
+    returns, rollouts, last_obs, kept = [], [], [], []
     for lo in range(0, total, size):
-      ret, aux_loss, rollout, obs = self._imagine(start[lo : lo + size])
-      ((-ret + aux_loss).sum() / total).backward()
+      ret, aux_loss, rollout, obs, (zs, inputs) = self._imagine(
+        start[lo : lo + size], offsets=capped
+      )
+      loss = -ret + aux_loss
+      if capped:
+        # First pass: the action gradients only; the policy's step waits for the
+        # batch median.
+        grads = torch.autograd.grad(loss.sum(), zs)
+        kept.append((inputs, torch.stack(grads, dim=1)))
+      else:
+        (loss.sum() / total).backward()
       returns.append(ret.detach())
       rollouts.append(rollout)
       last_obs.append(obs.detach())
+    cap_stats = self._capped_backward(kept, total) if capped else {}
     grad_norm = torch.nn.utils.clip_grad_norm_(self.actor_params, max_norm=1.0)
     if cfg.grad_clip_value > 0:
       torch.nn.utils.clip_grad_value_(self.actor_params, cfg.grad_clip_value)
@@ -168,8 +199,38 @@ class BpttPolicyLearner:
     return {
       "return": torch.cat(returns).mean(),
       "grad_norm": grad_norm,
+      **cap_stats,
       **self._fit_critic(rollout, obs),
       **getattr(self.actor, "auxiliary_stats", lambda: {})(),
+    }
+
+  def _capped_backward(
+    self, kept: list[tuple[list[TensorDict], torch.Tensor]], total: int
+  ) -> dict[str, torch.Tensor]:
+    """Second pass of the per-rollout cap. Rollout ``b``'s action gradients
+    ``(H, A)`` have norm ``G_b``; it gets the weight ``w_b = min(1, k med(G) / G_b)``
+    over the whole batch, and ``sum_t w_b g_bt . pi(o_bt)`` is pulled back through
+    the policy at the inputs it saw. That is ``sum_b w_b grad J_b``: the action
+    gradient already holds every later effect of an action. The actor's auxiliary
+    loss keeps its direct gradient, weighted the same way."""
+    norms = torch.cat([g.flatten(1).norm(dim=1) for _, g in kept])
+    median = norms.median()
+    weights = (self.cfg.grad_cap_k * median / norms.clamp_min(1e-12)).clamp(max=1.0)
+    lo = 0
+    for inputs, grads in kept:
+      w = weights[lo : lo + grads.shape[0]]
+      lo += grads.shape[0]
+      loss = 0.0
+      for t, obs in enumerate(inputs):
+        actions = self._rollout_actor(obs)
+        aux = getattr(self.actor, "auxiliary_loss", lambda: 0.0)()
+        loss = loss + (w * ((grads[:, t] * actions).sum(-1) + aux)).sum()
+      (loss / total).backward()
+    return {
+      "cap_fraction": (weights < 1).float().mean(),
+      "cap_norm_removed": 1 - (weights * norms).sum() / norms.sum(),
+      "rollout_grad_median": median,
+      "rollout_grad_max_over_median": norms.max() / median,
     }
 
   def _bootstrap(
