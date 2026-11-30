@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HOI 失败片段审查</title>
+<style>
+:root {
+  --bg: #0d1724; --panel: #142233; --panel2: #1b2c41; --line: #2a3f57;
+  --text: #dbe7f3; --dim: #93a8bd; --faint: #61778d;
+  --keep: #46d18b; --keep-bg: #143b2a; --drop: #ff7b72; --drop-bg: #45201f;
+  --warn: #f2c14e; --accent: #6cb6ff; --focus: #6cb6ff;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+button, select, input, textarea { font: inherit; color: inherit; }
+button {
+  background: var(--panel2); border: 1px solid var(--line); border-radius: 6px;
+  padding: 5px 11px; cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--focus); outline-offset: 1px;
+}
+button.on { background: var(--accent); color: #08131f; border-color: var(--accent); }
+select, input[type=search] {
+  background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; min-width: 0;
+}
+kbd {
+  font: 11px/1 ui-monospace, Consolas, monospace; padding: 2px 4px; border: 1px solid var(--line);
+  border-bottom-width: 2px; border-radius: 4px; color: var(--dim); background: var(--panel);
+}
+
+header {
+  display: flex; align-items: center; gap: 16px; padding: 10px 16px;
+  border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap;
+}
+header h1 { font-size: 16px; margin: 0; font-weight: 600; white-space: nowrap; }
+.sub { color: var(--dim); font-size: 12px; }
+.progress { flex: 1; min-width: 260px; }
+.bar { height: 8px; border-radius: 4px; background: var(--panel2); overflow: hidden; display: flex; }
+.bar i { display: block; height: 100%; }
+.bar .k { background: var(--keep); } .bar .d { background: var(--drop); }
+.counts { display: flex; gap: 14px; font-size: 12px; color: var(--dim); margin-top: 4px; flex-wrap: wrap; }
+.counts b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+#export { background: var(--accent); color: #08131f; border-color: var(--accent); font-weight: 600; }
+
+main { flex: 1; display: flex; min-height: 0; }
+aside {
+  width: 340px; flex: none; border-right: 1px solid var(--line); display: flex; flex-direction: column;
+  min-height: 0; background: var(--panel);
+}
+.filters { padding: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px; border-bottom: 1px solid var(--line); }
+.filters input[type=search] { grid-column: 1 / -1; }
+.listinfo { padding: 6px 10px; font-size: 12px; color: var(--dim); border-bottom: 1px solid var(--line); }
+#list { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; }
+#list li {
+  padding: 7px 10px 7px 8px; border-bottom: 1px solid #1d2e42; cursor: pointer; display: grid;
+  grid-template-columns: 10px 1fr; gap: 0 8px; border-left: 3px solid transparent;
+}
+#list li:hover { background: var(--panel2); }
+#list li.cur { background: #1f3550; border-left-color: var(--accent); }
+.dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 5px; background: #3b5068; }
+.dot.keep { background: var(--keep); } .dot.drop { background: var(--drop); }
+.li-top { font-size: 12px; color: var(--dim); display: flex; gap: 6px; align-items: center; }
+.li-name { font-size: 13px; word-break: break-all; }
+.badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+.badge { font-size: 11px; padding: 0 5px; border-radius: 3px; background: var(--panel2); color: var(--dim); }
+.badge.bad { background: #3a2424; color: #ffb3ad; } .badge.warn { background: #3b3220; color: var(--warn); }
+.badge.eval { background: #1e3550; color: #9fd0ff; }
+
+#viewer { flex: 1; min-width: 0; overflow-y: auto; padding: 14px 18px 30px; }
+.empty { color: var(--dim); padding: 60px 0; text-align: center; }
+.cliphead { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.cliphead h2 { margin: 0; font-size: 17px; word-break: break-all; }
+.videowrap { background: #000; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); }
+video { width: 100%; display: block; max-height: 62vh; background: #000; }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.row .label { color: var(--dim); font-size: 12px; margin-right: 2px; }
+.spacer { flex: 1; }
+.decide { display: flex; gap: 10px; align-items: stretch; margin-top: 12px; flex-wrap: wrap; }
+.decide button { padding: 10px 20px; font-size: 15px; font-weight: 600; border-width: 2px; }
+#keep { border-color: var(--keep); color: var(--keep); }
+#keep.on, #keep:hover { background: var(--keep); color: #062014; }
+#drop { border-color: var(--drop); color: var(--drop); }
+#drop.on, #drop:hover { background: var(--drop); color: #2a0806; }
+#clear { color: var(--dim); }
+.state { display: flex; align-items: center; font-size: 13px; color: var(--dim); }
+.state.keep { color: var(--keep); } .state.drop { color: var(--drop); }
+textarea {
+  width: 100%; min-height: 56px; resize: vertical; margin-top: 10px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+}
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 14px; }
+.cell { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; }
+.cell .k { font-size: 11px; color: var(--dim); }
+.cell .v { font-size: 15px; font-variant-numeric: tabular-nums; }
+.v.bad { color: var(--drop); } .v.ok { color: var(--keep); }
+.help { margin-top: 16px; color: var(--faint); font-size: 12px; line-height: 2; }
+.meta { margin-top: 10px; color: var(--faint); font-size: 12px; word-break: break-all; }
+#toast {
+  position: fixed; right: 18px; bottom: 18px; background: var(--panel2); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px 14px; max-width: 420px; display: none; box-shadow: 0 6px 20px #0008;
+}
+#toast.err { border-color: var(--drop); }
+
+@media (max-width: 900px) {
+  body { overflow: auto; }
+  main { flex-direction: column; }
+  aside { width: auto; border-right: 0; border-bottom: 1px solid var(--line); max-height: 45vh; }
+  #viewer { overflow: visible; padding: 12px 16px 24px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="title">HOI 失败片段审查</h1>
+    <div class="sub" id="subtitle"></div>
+  </div>
+  <div class="progress">
+    <div class="bar"><i class="k" id="barK"></i><i class="d" id="barD"></i></div>
+    <div class="counts" id="counts"></div>
+  </div>
+  <button id="export" title="导出全部片段的保留 / 丢弃表">导出 CSV</button>
+</header>
+<main>
+  <aside>
+    <div class="filters">
+      <select id="fObject" aria-label="物体"></select>
+      <select id="fSplit" aria-label="数据划分">
+        <option value="">全部划分</option><option value="train">train</option><option value="eval">eval</option>
+      </select>
+      <select id="fState" aria-label="审查状态">
+        <option value="">全部状态</option><option value="undecided">未审</option>
+        <option value="keep">保留</option><option value="drop">丢弃</option>
+      </select>
+      <select id="fKind" aria-label="失败类型">
+        <option value="">全部失败类型</option>
+        <option value="objonly">仅物体失败（人体通过）</option>
+        <option value="body">人体也失败</option>
+        <option value="fell">摔倒</option>
+      </select>
+      <select id="fSort" aria-label="排序">
+        <option value="order">按物体、库顺序</option>
+        <option value="obj">物体位置误差 大→小</option>
+        <option value="body">人体误差 大→小</option>
+        <option value="fail">首次失败 晚→早</option>
+      </select>
+      <select id="fContact" aria-label="接触类型">
+        <option value="">手 + 脚</option><option value="hand">手</option><option value="foot">脚</option>
+      </select>
+      <input type="search" id="fText" placeholder="搜索片段名…" aria-label="搜索">
+    </div>
+    <div class="listinfo" id="listinfo"></div>
+    <ul id="list"></ul>
+  </aside>
+  <section id="viewer"><div class="empty">加载中…</div></section>
+</main>
+<div id="toast" role="status"></div>
+
+<script>
+"use strict";
+const TYPE_ZH = { largebox: "大箱", smallbox: "小箱", plasticbox: "塑料箱", suitcase: "行李箱",
+  whitechair: "白椅", woodchair: "木椅", largetable: "大桌", smalltable: "小桌" };
+const SPEEDS = [0.25, 0.5, 1, 2];
+const FPS = 50;
+const S = { meta: null, clips: [], review: [], dec: {}, view: [], cur: null, speed: 1, auto: true };
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (v, d = 3) => (v === null || v === undefined || Number.isNaN(v) ? "—" : Number(v).toFixed(d));
+const short = (c) => c.name.split("/").pop();
+const stateOf = (c) => (S.dec[c.id] && S.dec[c.id].decision) || "undecided";
+
+function prefs(save) {
+  try {
+    if (save) localStorage.setItem("hoiReviewPrefs", JSON.stringify({ speed: S.speed, auto: S.auto }));
+    else {
+      const p = JSON.parse(localStorage.getItem("hoiReviewPrefs") || "{}");
+      if (SPEEDS.includes(p.speed)) S.speed = p.speed;
+      if (typeof p.auto === "boolean") S.auto = p.auto;
+    }
+  } catch (e) { /* storage unavailable: defaults */ }
+}
+
+function toast(msg, err) {
+  const t = $("toast");
+  t.textContent = msg; t.className = err ? "err" : ""; t.style.display = "block";
+  clearTimeout(toast.h); toast.h = setTimeout(() => (t.style.display = "none"), err ? 6000 : 3500);
+}
+
+async function load() {
+  prefs(false);
+  const r = await fetch("/api/state");
+  if (!r.ok) throw new Error("无法读取 /api/state");
+  const st = await r.json();
+  S.meta = st.meta; S.clips = st.clips; S.dec = st.decisions || {};
+  S.review = S.clips.filter((c) => c.verdict === "fail" && c.video)
+    .sort((a, b) => (a.order ?? a.index) - (b.order ?? b.index));
+  $("title").textContent = S.meta.title || "HOI 失败片段审查";
+  const sc = S.meta.scalars || {};
+  $("subtitle").textContent = `${S.meta.library || ""} · ${S.meta.physics || ""} 物理 · 全库 ${S.clips.length} 段，`
+    + `通过 ${S.meta.counts.pass}，失败 ${S.meta.counts.fail}，未计分 ${S.meta.counts.unscored}`;
+  const objs = [...new Set(S.review.map((c) => c.object))];
+  $("fObject").innerHTML = `<option value="">全部物体</option>` + objs.map((o) =>
+    `<option value="${esc(o)}">${esc(TYPE_ZH[o] || "")} ${esc(o)} (${S.review.filter((c) => c.object === o).length})</option>`).join("");
+  for (const id of ["fObject", "fSplit", "fState", "fKind", "fSort", "fContact"]) $(id).onchange = () => { refresh(); };
+  $("fText").oninput = () => refresh();
+  $("export").onclick = exportCsv;
+  refresh();
+  const first = S.view.find((c) => stateOf(c) === "undecided") || S.view[0];
+  if (first) select(first.id);
+  else $("viewer").innerHTML = `<div class="empty">没有需要审查的失败片段。</div>`;
+}
+
+function filtered() {
+  const o = $("fObject").value, sp = $("fSplit").value, st = $("fState").value, k = $("fKind").value;
+  const ct = $("fContact").value, q = $("fText").value.trim().toLowerCase();
+  let v = S.review.filter((c) => (!o || c.object === o) && (!sp || c.split === sp) && (!st || stateOf(c) === st)
+    && (!ct || c.contact === ct)
+    && (!k || (k === "objonly" ? c.phc_pass : k === "body" ? !c.phc_pass : c.fell))
+    && (!q || c.id.toLowerCase().includes(q)));
+  const by = $("fSort").value;
+  const m = (c, key) => c.metrics[key] ?? -1;
+  if (by === "obj") v = [...v].sort((a, b) => m(b, "object_pos_err_m/mean") - m(a, "object_pos_err_m/mean"));
+  if (by === "body") v = [...v].sort((a, b) => m(b, "body_err_m/mean") - m(a, "body_err_m/mean"));
+  if (by === "fail") v = [...v].sort((a, b) => (b.first_fail_s ?? 1e9) - (a.first_fail_s ?? 1e9));
+  return v;
+}
+
+function badges(c) {
+  const b = [];
+  if (c.split === "eval") b.push(`<span class="badge eval">eval</span>`);
+  b.push(c.phc_pass ? `<span class="badge">人体 ✓</span>` : `<span class="badge bad">人体 ✗</span>`);
+  if (!c.object_pose_pass) b.push(`<span class="badge bad">物体 ✗</span>`);
+  if (c.fell) b.push(`<span class="badge warn">摔倒</span>`);
+  if (c.first_fail_s !== null) b.push(`<span class="badge">首败 ${fmt(c.first_fail_s, 2)} s</span>`);
+  if (S.dec[c.id] && S.dec[c.id].note) b.push(`<span class="badge" title="${esc(S.dec[c.id].note)}">✎ 备注</span>`);
+  return b.join("");
+}
+
+function refresh() {
+  S.view = filtered();
+  const list = $("list");
+  list.innerHTML = S.view.map((c) => `<li data-id="${esc(c.id)}" class="${c.id === S.cur ? "cur" : ""}">
+    <span class="dot ${stateOf(c)}"></span>
+    <div><div class="li-top">${esc(TYPE_ZH[c.object] || "")} ${esc(c.object)} · ${c.contact === "foot" ? "脚" : "手"} · ${esc(c.dataset)}</div>
+    <div class="li-name">${esc(short(c))}</div><div class="badges">${badges(c)}</div></div></li>`).join("");
+  for (const li of list.children) li.onclick = () => select(li.dataset.id);
+  $("listinfo").textContent = `显示 ${S.view.length} / ${S.review.length} 个失败片段`;
+  counts();
+}
+
+function counts() {
+  const n = S.review.length;
+  const k = S.review.filter((c) => stateOf(c) === "keep").length;
+  const d = S.review.filter((c) => stateOf(c) === "drop").length;
+  $("barK").style.width = `${(100 * k) / Math.max(n, 1)}%`;
+  $("barD").style.width = `${(100 * d) / Math.max(n, 1)}%`;
+  const pass = S.meta.counts.pass;
+  $("counts").innerHTML = `<span>已审 <b>${k + d}</b> / ${n}</span><span>保留 <b>${k}</b></span>`
+    + `<span>丢弃 <b>${d}</b></span><span>未审 <b>${n - k - d}</b></span>`
+    + `<span>最终保留 <b>${pass + k}</b> = 通过 ${pass} + 保留 ${k}</span>`;
+}
+
+function cell(k, v, cls) { return `<div class="cell"><div class="k">${k}</div><div class="v ${cls || ""}">${v}</div></div>`; }
+
+function select(id) {
+  const c = S.review.find((x) => x.id === id);
+  if (!c) return;
+  S.cur = id;
+  for (const li of $("list").children) li.classList.toggle("cur", li.dataset.id === id);
+  const li = [...$("list").children].find((x) => x.dataset.id === id);
+  if (li) li.scrollIntoView({ block: "nearest" });
+  const m = c.metrics, th = S.meta.thresholds || {};
+  const poster = c.stills && c.stills.length ? `/videos/${encodeURIComponent(c.stills[Math.floor(c.stills.length / 2)])}` : "";
+  const d = S.dec[id] || {};
+  $("viewer").innerHTML = `
+    <div class="cliphead"><h2>${esc(short(c))}</h2>
+      <span class="sub">${esc(c.id)} · ${esc(TYPE_ZH[c.object] || "")} ${esc(c.object)} (${esc(c.variant)}) · ${c.contact === "foot" ? "脚接触" : "手接触"} · ${esc(c.split)}${c.trimmed ? " · 训练时裁剪过" : ""}</span></div>
+    <div class="videowrap"><video id="v" controls autoplay muted loop playsinline preload="auto"
+      src="/videos/${encodeURIComponent(c.video)}" ${poster ? `poster="${poster}"` : ""}></video></div>
+    <div class="row">
+      <span class="label">速度</span>${SPEEDS.map((s, i) => `<button class="spd ${s === S.speed ? "on" : ""}" data-s="${s}" title="${i + 1}">${s}×</button>`).join("")}
+      <button id="jump" ${c.first_fail_s === null ? "disabled" : ""}>跳到首次失败 ${c.first_fail_s === null ? "" : fmt(c.first_fail_s, 2) + " s"} <kbd>F</kbd></button>
+      <span class="spacer"></span>
+      <button id="prev">← 上一个</button><button id="next">下一个 →</button>
+    </div>
+    <div class="decide">
+      <button id="keep" class="${d.decision === "keep" ? "on" : ""}">保留 <kbd>K</kbd></button>
+      <button id="drop" class="${d.decision === "drop" ? "on" : ""}">丢弃 <kbd>D</kbd></button>
+      <button id="clear">清除 <kbd>U</kbd></button>
+      <span class="state ${d.decision || ""}" id="state">${d.decision === "keep" ? "已标记：保留" : d.decision === "drop" ? "已标记：丢弃" : "未审"}</span>
+      <span class="spacer"></span>
+      <label class="state"><input type="checkbox" id="auto" ${S.auto ? "checked" : ""}>&nbsp;标记后跳到下一个未审</label>
+    </div>
+    <textarea id="note" placeholder="备注（可选）：例如 物体只是轻微滑落 / 手穿模严重 …  失焦或停顿后自动保存">${esc(d.note || "")}</textarea>
+    <div class="grid">
+      ${cell("人体 PHC", c.phc_pass ? "通过" : "失败", c.phc_pass ? "ok" : "bad")}
+      ${cell("物体位姿", c.object_pose_pass ? "通过" : "失败", c.object_pose_pass ? "ok" : "bad")}
+      ${cell("摔倒", c.fell ? `是${c.fall_s !== null ? "，" + fmt(c.fall_s, 2) + " s" : ""}` : "否", c.fell ? "bad" : "ok")}
+      ${cell("首次失败", c.first_fail_s === null ? "—" : fmt(c.first_fail_s, 2) + " s")}
+      ${cell("人体位置误差 均值", fmt(m["body_err_m/mean"]) + " m")}
+      ${cell("物体位置误差 均值", fmt(m["object_pos_err_m/mean"]) + " m")}
+      ${cell("物体朝向误差 均值", fmt(m["object_ori_err_deg/mean"], 1) + "°")}
+      ${cell("左手 / 右手误差 均值", fmt(m["left_hand_err_m/mean"]) + " / " + fmt(m["right_hand_err_m/mean"]) + " m")}
+      ${cell("关节 RMSE 均值", fmt(m["joint_rmse_rad/mean"]) + " rad")}
+      ${cell("时长 / 起始帧", `${fmt(c.seconds, 2)} s / 第 ${c.start_frame} 帧`)}
+    </div>
+    <div class="meta">失败阈值：人体 ${fmt(th.body_fail_m, 2)} m，物体位置 ${fmt(th.object_pos_fail_m, 2)} m，物体朝向 ${fmt(th.object_ori_fail_deg, 0)}°（持续 ${fmt(th.object_fail_s, 2)} s）；摔倒 下降 ${fmt(th.fall_drop_m, 2)} m。
+      rollout 文件 <code>${esc(c.rollout_file)}</code></div>
+    <div class="help"><kbd>K</kbd> 保留 &nbsp; <kbd>D</kbd> 丢弃 &nbsp; <kbd>U</kbd> 清除 &nbsp; <kbd>←</kbd>/<kbd>→</kbd> 上一个 / 下一个 &nbsp;
+      <kbd>空格</kbd> 播放 / 暂停 &nbsp; <kbd>,</kbd>/<kbd>.</kbd> 逐帧 &nbsp; <kbd>1</kbd>–<kbd>4</kbd> 速度 &nbsp; <kbd>F</kbd> 跳到首次失败 &nbsp; <kbd>N</kbd> 写备注 &nbsp; <kbd>Esc</kbd> 离开备注框</div>`;
+  const v = $("v");
+  v.playbackRate = S.speed;
+  v.addEventListener("loadedmetadata", () => (v.playbackRate = S.speed));
+  for (const b of document.querySelectorAll(".spd")) b.onclick = () => setSpeed(+b.dataset.s);
+  $("jump").onclick = jump;
+  $("prev").onclick = () => step(-1);
+  $("next").onclick = () => step(1);
+  $("keep").onclick = () => decide("keep");
+  $("drop").onclick = () => decide("drop");
+  $("clear").onclick = () => decide(null);
+  $("auto").onchange = (e) => { S.auto = e.target.checked; prefs(true); };
+  const note = $("note");
+  note.oninput = () => { clearTimeout(note.h); note.h = setTimeout(() => saveNote(id, note.value), 900); };
+  note.onblur = () => { clearTimeout(note.h); saveNote(id, note.value); };
+}
+
+function setSpeed(s) {
+  S.speed = s; prefs(true);
+  const v = $("v"); if (v) v.playbackRate = s;
+  for (const b of document.querySelectorAll(".spd")) b.classList.toggle("on", +b.dataset.s === s);
+}
+
+function jump() {
+  const c = S.review.find((x) => x.id === S.cur), v = $("v");
+  if (!c || c.first_fail_s === null || !v) return;
+  v.currentTime = Math.max(0, c.first_fail_s - 0.5); v.play();
+}
+
+function step(dir) {
+  const i = S.view.findIndex((c) => c.id === S.cur);
+  const n = S.view[i + dir];
+  if (n) select(n.id);
+}
+
+async function post(body) {
+  const r = await fetch("/api/decision", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+// Decisions take effect on the page at once; the saves go to the server one after another,
+// in order, and a failed one is rolled back with a message.
+S.queue = Promise.resolve();
+function apply(id, entry) {
+  if (!entry || (!entry.decision && !entry.note)) delete S.dec[id];
+  else S.dec[id] = entry;
+}
+function send(id, body, prev) {
+  S.queue = S.queue.then(() => post({ clip: id, ...body })).catch((e) => {
+    apply(id, prev);
+    refresh();
+    if (S.cur === id) showDecision(id);
+    toast(`保存失败（${short(S.review.find((c) => c.id === id) || { name: id })} 已恢复原状态）：${e.message}`, true);
+  });
+}
+
+function decide(decision) {
+  const id = S.cur;
+  if (!id) return;
+  const el = $("note");
+  if (el) clearTimeout(el.h);
+  const prev = S.dec[id] ? { ...S.dec[id] } : undefined;
+  const note = el ? el.value.trim() : (prev && prev.note) || "";
+  apply(id, { decision, note, updated: new Date().toISOString() });
+  send(id, { decision, note }, prev);
+  const pos = S.view.findIndex((c) => c.id === id);
+  const before = S.view.slice();
+  refresh();
+  if (decision && S.auto) {
+    // the next undecided clip after this one in the list as it was (wrapping), else stay
+    const after = before.slice(pos + 1).concat(before.slice(0, pos + 1));
+    const n = after.find((c) => c.id !== id && stateOf(c) === "undecided" && S.view.includes(c));
+    if (n) return select(n.id);
+    toast("当前筛选下已全部审完");
+  }
+  showDecision(id);
+}
+
+function showDecision(id) {
+  // update the buttons in place, so the video keeps playing
+  const d = S.dec[id] || {};
+  if (!$("keep")) return;
+  $("keep").classList.toggle("on", d.decision === "keep");
+  $("drop").classList.toggle("on", d.decision === "drop");
+  const st = $("state");
+  st.className = `state ${d.decision || ""}`;
+  st.textContent = d.decision === "keep" ? "已标记：保留" : d.decision === "drop" ? "已标记：丢弃" : "未审";
+  for (const li of $("list").children) li.classList.toggle("cur", li.dataset.id === id);
+}
+
+function saveNote(id, text) {
+  const prev = S.dec[id] ? { ...S.dec[id] } : undefined;
+  const note = text.trim();
+  if (note === ((prev && prev.note) || "")) return;
+  apply(id, { decision: (prev && prev.decision) || null, note, updated: new Date().toISOString() });
+  send(id, { note }, prev);
+  refresh();
+  toast("备注已保存");
+}
+
+async function exportCsv() {
+  const und = S.review.filter((c) => stateOf(c) === "undecided").length;
+  if (und && !confirm(`还有 ${und} 个失败片段未审，它们在 CSV 里会标为 undecided。仍然导出吗？`)) return;
+  try {
+    const r = await fetch("/api/export.csv");
+    if (!r.ok) throw new Error(r.statusText);
+    const blob = await r.blob();
+    const name = r.headers.get("X-Saved-To") || "review.csv";
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast(`已导出 ${name}（同时保存在数据目录）`);
+  } catch (e) { toast("导出失败：" + e.message, true); }
+}
+
+// a clicked button keeps no focus, so Space / arrows stay with the shortcuts below
+document.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) b.blur(); });
+
+document.addEventListener("keydown", (e) => {
+  const t = e.target;
+  if (t.tagName === "TEXTAREA" || (t.tagName === "INPUT" && t.type !== "checkbox")) {
+    if (e.key === "Escape") t.blur();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const v = $("v");
+  const k = e.key.toLowerCase();
+  const act = {
+    k: () => decide("keep"), d: () => decide("drop"), u: () => decide(null),
+    arrowright: () => step(1), arrowleft: () => step(-1),
+    " ": () => v && (v.paused ? v.play() : v.pause()),
+    ",": () => v && (v.pause(), (v.currentTime = Math.max(0, v.currentTime - 1 / FPS))),
+    ".": () => v && (v.pause(), (v.currentTime = Math.min(v.duration || 0, v.currentTime + 1 / FPS))),
+    f: jump, n: () => $("note") && $("note").focus(),
+    1: () => setSpeed(SPEEDS[0]), 2: () => setSpeed(SPEEDS[1]), 3: () => setSpeed(SPEEDS[2]), 4: () => setSpeed(SPEEDS[3]),
+  }[k];
+  if (act) { e.preventDefault(); act(); }
+});
+
+load().catch((e) => { $("viewer").innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; });
+</script>
+</body>
+</html>
