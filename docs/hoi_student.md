@@ -1,0 +1,61 @@
+# HOI student: DAgger distillation into a flow-matching transformer
+
+Code: `src/supermimic/student/`, entry points `src/supermimic/scripts/train_student.py` and
+`eval_student.py`, jobs `tools/hoi/train_student.sbatch` and `smoke_student.sbatch`.
+
+## What is copied from ProtoMotions `hoi/keyframe_history`
+
+The student is ProtoMotions' latest keyframe recipe, variant v3 of arm E, trained here from scratch
+(not from the released v5 student):
+
+- **Network** (`model.py`): the v5 unified diffusion-policy transformer (d 512, 4 pre-norm layers,
+  8 heads, FFN 1024, readout at the current proprio token), the multimodal C root-waypoint family and
+  the D/E object family (10-frame object pose history, object keyframe and 2 past keyframes, a
+  128-point PointNet shape token). The action head is the x0-parameterized FiLM MLP (512, 512) with
+  zero-initialized modulations and output, sampled by 6 Euler steps. Every condition token has a
+  sinusoidal time embedding (seconds × 0.25).
+- **Modes** (`condition.py`), one per episode:
+  - dense: the reduced64 reference (torso rotation relative to the current torso | joint velocities |
+    joint positions) at 1, 2, 5, 7, 12, 18, 25 frames ahead;
+  - vr3pt: head and both hands, position and rotation, at the same seven slots;
+  - planner: one countdown keyframe (pelvis xy / yaw, both hands and feet, the object pose) at a
+    deadline drawn by `ultra_speed_dense` (1–2 s while the reference object is slower than 0.2 m/s,
+    else 0.5–1 s, capped at the clip end), the 2 previous keyframes at negative times, root / hands+feet
+    / object each visible with p 0.8 per episode, hand rotation with p 0.5.
+  The object history and shape are seen in every mode; only the planner shows object targets.
+- **Noise**: zero flow init noise when collecting and evaluating (v2f_zero); student-only sensor
+  noise on the proprio history (gyro 0.2 rad/s, joints 0.01 rad, joint velocity 0.5 rad/s, gravity
+  0.05 rad) and on the object pose (per frame 5 mm / 0.02 rad, per episode bias 10 mm / 0.03 rad).
+- **Training**: flow-matching x0 loss with logit-normal t (mean −0.4), 5 % element dropout on the
+  condition masks, 2 AdamW steps per iteration on 16384 samples (half new, half from a 131072-sample
+  ring, mode-stratified), gradient clip 1.0, weight decay 0.
+
+## What differs, and why
+
+| | ProtoMotions v3 | here |
+|---|---|---|
+| start | released v5 student, staged unfreezing at update 2000 | from scratch, all groups train from update 0 |
+| learning rate | per group, 1e-4 new encoders, 3e-5 pretrained, 1.8e-5 head | 1e-4 for all, linear warm-up over 1000 updates (user, 2026-11-30) |
+| normalizers | v5's, frozen | recorded from collected (unmasked) observations until iteration 2000, then frozen |
+| rollout | student only from iteration 1, 1024 worlds × 16 steps | teacher executes a share β of new episodes, β 1 → 0 over 1000 iterations; 4096 worlds × 4 steps |
+| mode mix | 0.3 / 0.3 / 0.4 | 0.4 / 0.2 / 0.4 (dense / vr3pt / planner, user) |
+| VR head | dummy body 0.4 m above the pelvis | hw3's head (mid360) frame on `torso_link` (user) |
+| hands | rubber_hand, wrist_yaw_link + (0.12, 0, 0) | same offset on mjlab's wrist_yaw_link |
+| shape points | object mesh | union surface of the library's collision hulls, FPS 128 |
+| teacher | ULTRA PPO 5800 | Supermimic privileged MLP, simref fine-tune iter_003250 (EMA actor) |
+| physics | ProtoMotions' | Supermimic hw3 with its randomization, mjlab action contract |
+| resets | failure-segment RSI | the teacher's `ReturnSampler` on env rewards |
+| always-hidden v5 tokens | dense max-coords and joint grid, padded | not built (same output) |
+
+Frames: the library is 50 Hz, one frame per control step. At a decision `cmd.time_steps` is the frame
+the next state is scored against, so the current state is frame `time_steps - 1` and a slot `s` frames
+ahead reads frame `time_steps - 1 + s` (clamped to the clip's last frame, its time staying `s · dt`).
+
+## Evaluation
+
+`StudentEvaluator` reuses `HoiEvaluator` (one world per held-out clip, nominal physics, first allowed
+start frame, no early terminations, seed 42, the teacher's pass/fail rules) and plays the student in one
+forced mode with clean inputs, every planner part visible, zero init noise. Dense mode is directly
+comparable to the teacher (`run_teacher` plays it in the same harness: 80/84 in one run on
+`simref_eval_20261127_02`, repeat mean 77.4). The evaluation is nondeterministic; compare repeat means
+(`eval_student.py --repeats 8`).
