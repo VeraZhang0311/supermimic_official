@@ -135,6 +135,11 @@ class SuperMimicRunnerCfg:
   """Run directory (actor.pt, actor_ema.pt, critic.pt, world_model.pt) whose weights
   start this new run; the inputs this run adds (sim context columns, the in-flight
   command) start at zero weight. Ignored when ``log_dir`` resumes a run."""
+  init_world_model: bool = True
+  """With ``init_from``: also start from its world model. False keeps this run's freshly
+  initialized world model, which the warm-up (``wm_warmup_updates``) trains on this run's
+  data before the first policy update; actor, EMA actor and critic still come from
+  ``init_from``."""
 
 
 @dataclass
@@ -607,10 +612,12 @@ class SuperMimicRunner:
 
   def _init_from_weights(self, src: Path) -> None:
     """Start a new run from the weights of run directory ``src`` (``init_from``):
-    actor, EMA actor, critic and world model; optimizers, counters, sampler and
-    replay buffer start fresh, and the world-model warm-up runs as for any new run.
-    Inputs this run adds are new last columns of the first layers (critic: sim
-    context; dynamics: sim context, in-flight command) and start at zero weight."""
+    actor, EMA actor, critic and, unless ``init_world_model`` is False, world model;
+    optimizers, counters, sampler and replay buffer start fresh, and the world-model
+    warm-up runs as for any new run. Inputs this run adds are new last columns of the
+    first layers (critic: sim context; dynamics: sim context, in-flight command) and
+    start at zero weight. The action contract and sim context are checked against
+    ``src``'s world-model bundle either way: the actor and critic were trained on them."""
 
     def load(name: str):
       return torch.load(src / name, map_location=self.device, weights_only=False)
@@ -632,7 +639,8 @@ class SuperMimicRunner:
           f"init_from: {src} was trained with another {name} than this env's; pick the same "
           "action contract (--runner.hoi-action-contract)"
         )
-    widened += [f"dynamics.{k}" for k in load_widened(self._dynamics, bundle["dynamics"])]
+    if self.cfg.init_world_model:
+      widened += [f"dynamics.{k}" for k in load_widened(self._dynamics, bundle["dynamics"])]
     old_ctx, ctx = bundle["sim_context"], self._sim_context
     n = old_ctx["mean"].numel()
     if not (
@@ -640,8 +648,9 @@ class SuperMimicRunner:
       and torch.allclose(old_ctx["scale"].to(self.device), ctx.scale[:n])
     ):
       raise ValueError(f"init_from: {src}'s sim context columns are not this run's first {n}")
+    loaded = "world model" if self.cfg.init_world_model else "not the world model (fresh)"
     print(
-      f"[INFO] Initialized from {src}: actor, EMA actor, critic, world model; widened "
+      f"[INFO] Initialized from {src}: actor, EMA actor, critic, {loaded}; widened "
       f"{widened or 'nothing'} (sim context {n} -> {ctx.output_dim} columns)"
     )
 
