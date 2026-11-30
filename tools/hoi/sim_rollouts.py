@@ -2,21 +2,27 @@
 
 Each clip is played once from its first frame with the protected evaluation's
 settings and scored with its rules (``supermimic.hoi.evaluate``: EMA actor, nominal
-physics and object mass, no domain randomization, no reset noise, no early
-termination, seed 42). Writes into ``--out``:
+physics of the run's ``hoi_physics`` and nominal object mass, no domain
+randomization, no reset noise, no early termination, seed 42). Writes into ``--out``:
 
   clips/<dataset>__<clip>.npz   simulated states, velocities, joint position targets,
                                 actuator torques, robot-object contact forces and
                                 deepest contact distances, the eval's per-frame errors
                                 and the clip's verdicts
   clips.csv                     one row per clip: split, object, contact type, verdicts
+  eval.json, rollout.npz,       the same rollout in ``render_eval.py rollout``'s format,
+  scene.mjb                     for ``render_eval.py bundle`` / ``render``
+  physics.json                  simulator options, control rate, actuators, objects
   scenes/<variant>/scene.xml    standalone MJCF per object variant: robot, that object,
                                 floors and the simulator's options (SCENE_LS_ITERATIONS
                                 aside); the robot's meshes in scenes/assets/
   scenes/replay_check.json      the scenes compared with the simulator's model, and
                                 saved states re-simulated one control step in CPU
                                 MuJoCo on them (replay_check.py, copied next to it)
-  physics.json                  simulator options, control rate, actuators, objects
+
+The scenes, the replay check and the actuator table model mjlab's position
+actuators; for other robot physics (hw3: explicit PD with a motor envelope and a
+command delay, computed outside MuJoCo) they are not written.
 
   python tools/hoi/sim_rollouts.py --train-lib LIB --lib FULL_LIB --run-dir logs/... \
       --wandb-run entity/project/run_id --out DIR
@@ -161,6 +167,7 @@ def make_recorder(base):
       self._capture_state()
       s = self.steps
       s["ctrl"].append(self.env.unwrapped.sim.data.ctrl.clone())
+      s["joint_pos_target"].append(robot.data.joint_pos_target.clone())
       s["actuator_force"].append(robot.data.actuator_force.clone())
       limb, total = self.limb.data, self.total.data
       s["contact_force"].append(
@@ -190,7 +197,7 @@ def build_runner(args, device):
   from mjlab.tasks.registry import load_env_cfg
 
   import supermimic.tasks  # noqa: F401
-  from supermimic.hoi.env_cfg import configure_hoi_env
+  from supermimic.hoi.env_cfg import configure_hoi_env, configure_hoi_physics
   from supermimic.runners.run_config import load_runner_cfg
   from supermimic.runners.supermimic_runner import SuperMimicRunner
   from supermimic.scripts.train_utils import create_env
@@ -200,6 +207,10 @@ def build_runner(args, device):
   cfg.eval_motion_file = None  # the recording evaluator is built separately
   env_cfg = load_env_cfg("SuperMimic-HOI-G1", play=False)
   configure_hoi_env(env_cfg, args.train_lib)
+  # The run's own physics, as train.py builds it: its sim context and world model match.
+  configure_hoi_physics(
+    env_cfg, cfg.hoi_physics, push=cfg.hoi_push, action_contract=cfg.hoi_action_contract
+  )
   env_cfg.commands["motion"].sampling_mode = (
     "external" if cfg.sampling_mode == "return" else cfg.sampling_mode
   )
@@ -401,6 +412,60 @@ def write_scenes(raw, variants, out: Path) -> dict:
   return report
 
 
+def clip_file(info: dict) -> str:
+  """A clip's npz name for libraries built without ``package_file`` (combine_libraries)."""
+  return f"clips/{info['dataset']}__{info['name'].replace('/', '__')}.npz"
+
+
+def write_render_rollout(out: Path, lib: Path, ev, m, raw, frames, series, verdicts, scal, args):
+  """The rollout in ``render_eval.py rollout``'s format (eval.json, rollout.npz, scene.mjb):
+  per step and world the simulated state and the reference state it was scored against,
+  so that ``render_eval.py bundle`` and ``render`` work on it unchanged."""
+  import mujoco
+
+  ends = np.load(lib / "motion_ends.npy")
+  starts = np.r_[0, ends[:-1]]
+  # The frame index of each step (after the step: the reference frame it is scored
+  # against), kept inside its clip where a world has run past its end (invalid steps).
+  g = np.clip(frames["time_steps"][1:], starts[None], ends[None] - 1)
+  qpos = frames["qpos"][1:]
+  ref = np.zeros_like(qpos)
+  ref[..., 0:3] = np.load(lib / "root_pos_w.npy")[g]
+  ref[..., 3:7] = np.load(lib / "root_quat_w.npy")[g]
+  ref[..., 7:36] = np.load(lib / "joint_pos.npy")[g]
+  ref[..., 36:39] = np.load(lib / "hoi" / "object_pos_w.npy")[g]
+  ref[..., 39:43] = np.load(lib / "hoi" / "object_quat_w.npy")[g]
+  hand_contact = np.load(lib / "hoi" / "hand_contact.npy")[g] == 1
+  geom_pos = raw.sim.model.geom_pos.cpu().numpy()
+  if geom_pos.ndim == 2:
+    geom_pos = np.broadcast_to(geom_pos, (len(verdicts), *geom_pos.shape))
+  np.savez_compressed(
+    out / "rollout.npz",
+    geom_pos=geom_pos,
+    dt=ev.dt,
+    robot_adr=ev.robot_adr,
+    object_adr=ev.object_adr,
+    qpos=qpos,
+    ref_qpos=ref,
+    ref_hand_contact=hand_contact,
+    **series,
+  )
+  mujoco.mj_saveModel(m, str(out / "scene.mjb"), None)
+  (out / "eval.json").write_text(
+    json.dumps(
+      {
+        "run_dir": args.run_dir,
+        "wandb_run": args.wandb_run,
+        "eval_lib": str(lib),
+        "physics": ev.physics,
+        "scalars": scal,
+        "clips": verdicts,
+      },
+      indent=1,
+    )
+  )
+
+
 def main() -> None:
   ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   ap.add_argument(
@@ -468,6 +533,14 @@ def main() -> None:
     raise ValueError(
       f"unexpected qpos layout: robot {ev.robot_adr}, joints {ja}, object {ev.object_adr}"
     )
+  # mjlab's robot: MuJoCo position actuators (ctrl = joint target), which the standalone
+  # scenes reproduce. Other physics apply their own PD law as torques.
+  position_actuators = ev.physics == "mjlab"
+  if not position_actuators:
+    print(
+      f"[note] {ev.physics} physics: no standalone scenes, replay check or actuator table",
+      flush=True,
+    )
 
   row = ev.run()
   table = row["Eval/clips_table"]
@@ -488,6 +561,9 @@ def main() -> None:
   if not len(verdicts) == len(clips_json) == raw.num_envs:
     raise ValueError("one world per clip expected")
 
+  files = [i.get("package_file") or clip_file(i) for i in clips_json]
+  if len(set(files)) != len(files):
+    raise ValueError("two clips would share an npz name")
   (out / "clips").mkdir(parents=True)
   rows = []
   dt = ev.dt
@@ -538,7 +614,13 @@ def main() -> None:
       "qpos": q,
       "qvel": frames["qvel"][: n + 1, c],
       "ctrl": steps["ctrl"][:n, c],
-      "joint_pos_target": steps["ctrl"][:n, c][:, ctrl_cols],
+      # Position actuators hold the target in ctrl; other physics keep it in the entity
+      # (the PD law's target, before any command delay).
+      "joint_pos_target": (
+        steps["ctrl"][:n, c][:, ctrl_cols]
+        if position_actuators
+        else steps["joint_pos_target"][:n, c]
+      ),
       "joint_torque": steps["actuator_force"][:n, c][:, perm],
       "contact_names": np.asarray(CONTACT_NAMES),
       "contact_force": steps["contact_force"][:n, c],
@@ -546,14 +628,9 @@ def main() -> None:
       "contact_min_dist": steps["contact_dist"][:n, c],
       "ref_frame": ref_frame.astype(np.int32),
     }
-    for k in (
-      "body_err_m",
-      "left_hand_err_m",
-      "right_hand_err_m",
-      "object_pos_err_m",
-      "object_ori_err_deg",
-    ):
-      p[f"err_{k}"] = series[k][:n, c]
+    for k in series:  # the eval's per-frame series (errors, reference time, ...)
+      if k != "valid":
+        p[f"err_{k}"] = series[k][:n, c]
     if not np.allclose(p["joint_pos"], frames["joint_pos"][: n + 1, c], atol=1e-6):
       raise ValueError(f"world {c}: joint positions in qpos and entity data differ")
     p = {
@@ -564,7 +641,7 @@ def main() -> None:
       )
       for k, v in p.items()
     }
-    file = info["package_file"]
+    file = info.get("package_file") or clip_file(info)
     first_fail = verdict["first_fail_s"]
     if verdict["start_frame"] != start_frame:
       raise ValueError(f"world {c}: the eval reports start frame {verdict['start_frame']}, not {start_frame}")
@@ -587,19 +664,23 @@ def main() -> None:
       object_type=var.type,
       object_collision=var.name,
       object_mass=np.float32(var.mass),
-      scene=f"scenes/{var.name}/scene.xml",
+      scene=f"scenes/{var.name}/scene.xml" if position_actuators else "",
+      robot_physics=ev.physics,
       split=info["split"],
       contact_type=verdict["kind"],
       source_dataset=info["dataset"],
       source_clip=info["source_clip"],
+      library_clip=info["name"],
       reference_file=file,
     )
     rows.append(
       {
+        "name": info["name"],
         "file": file,
         "dataset": info["dataset"],
         "clip": info["source_clip"],
         "split": info["split"],
+        "trimmed": int(bool(info.get("trimmed"))),
         "object": var.type,
         "variant": var.name,
         "contact": verdict["kind"],
@@ -628,14 +709,17 @@ def main() -> None:
     w = csv.DictWriter(fh, fieldnames=list(rows[0]))
     w.writeheader()
     w.writerows(rows)
+  scal = {k: v for k, v in row.items() if k != "Eval/clips_table"}
+  write_render_rollout(out, lib, ev, m, raw, frames, series, verdicts, scal, args)
 
-  scenes = write_scenes(raw, variants, out)
+  scenes = write_scenes(raw, variants, out) if position_actuators else None
   decimation = int(raw.cfg.decimation)
 
   kp = m.actuator_gainprm[ctrl_cols, 0]
   kd = -m.actuator_biasprm[ctrl_cols, 2]
   dof = m.jnt_dofadr[joint_ids]
   physics = {
+    "robot_physics": ev.physics,
     "physics_timestep_s": float(m.opt.timestep),
     "decimation": decimation,
     "control_dt_s": float(dt),
@@ -652,7 +736,9 @@ def main() -> None:
         "joint_range": m.jnt_range[joint_ids[i]].tolist(),
       }
       for i, jn in enumerate(robot.joint_names)
-    ],
+    ]
+    if position_actuators
+    else None,
     "objects": [
       {
         "variant": v.name,
@@ -680,12 +766,12 @@ def main() -> None:
     "library": str(lib.resolve()),
   }
   (out / "physics.json").write_text(json.dumps(physics, indent=1))
-  shutil.copyfile(Path(__file__).with_name("replay_check.py"), out / "replay_check.py")
-  check = check_dir(out, CHECK_CLIPS_PER_VARIANT)
-  (out / "scenes" / "replay_check.json").write_text(
-    json.dumps({"scenes": scenes, "one_step_replays": check}, indent=1)
-  )
-  scal = {k: v for k, v in row.items() if k != "Eval/clips_table"}
+  if position_actuators:
+    shutil.copyfile(Path(__file__).with_name("replay_check.py"), out / "replay_check.py")
+    check = check_dir(out, CHECK_CLIPS_PER_VARIANT)
+    (out / "scenes" / "replay_check.json").write_text(
+      json.dumps({"scenes": scenes, "one_step_replays": check}, indent=1)
+    )
   (out / "eval_scalars.json").write_text(json.dumps(scal, indent=1))
   by_split = defaultdict(list)
   scored_rows = [r for r in rows if r["scored"]]
