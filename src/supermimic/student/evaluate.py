@@ -68,6 +68,7 @@ class StudentEvaluator(HoiEvaluator):
     inputs = StudentInputs(
       raw, self.inputs_cfg, student.cfg, self.shape_points, seed=EVAL_SEED + mode, forced_mode=mode, all_visible=True
     )
+    self.inputs = inputs  # read by recording subclasses (tools/hoi/render_student.py)
     env.reset()
     n = env.num_envs
     active = torch.ones(n, dtype=torch.bool, device=raw.device)

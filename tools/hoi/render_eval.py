@@ -33,6 +33,7 @@ header (title, verdicts, time), without the error curves.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import random
@@ -325,8 +326,42 @@ HAND_LINKS = (
 GROUPS = {"sim": (0, 3), "overlay": (0, 2, 3), "ref": (2, 3)}
 
 
-def _robot_spec(urdf: Path):
-  """The URDF's visual geoms as a free-floating MjSpec (collision geoms dropped)."""
+def _decimate_stl(raw: bytes, cell: float) -> bytes:
+  """A binary STL's vertices merged on a ``cell``-metre grid (vertex clustering):
+  far fewer triangles for a slow GPU, the same shape at video resolution. ASCII STLs
+  are returned unchanged."""
+  if len(raw) < 84 or len(raw) != 84 + 50 * int(np.frombuffer(raw[80:84], "<u4")[0]):
+    return raw
+  tri = np.frombuffer(raw[84:], np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))["v"]
+  keys, ids = np.unique(np.floor(tri.reshape(-1, 3) / cell).astype(np.int64), axis=0, return_inverse=True)
+  ids = ids.reshape(-1)
+  pts = np.zeros((len(keys), 3))
+  np.add.at(pts, ids, tri.reshape(-1, 3))
+  pts /= np.bincount(ids, minlength=len(keys))[:, None]
+  faces = ids.reshape(-1, 3)
+  faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
+  _, keep = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
+  faces = faces[np.sort(keep)]
+  v = pts[faces].astype("<f4")
+  n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+  n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+  out = np.zeros(len(faces), np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
+  out["n"], out["v"] = n, v
+  return raw[:80] + np.uint32(len(faces)).tobytes() + out.tobytes()
+
+
+@functools.cache
+def _mesh_assets(meshes: str, simplify: float) -> dict[str, bytes]:
+  """Every mesh file's bytes, simplified once per process (see ``_decimate_stl``)."""
+  assets = {p.name: p.read_bytes() for p in Path(meshes).iterdir()}
+  if simplify > 0:
+    assets = {k: _decimate_stl(v, simplify) if k.lower().endswith(".stl") else v for k, v in assets.items()}
+  return assets
+
+
+def _robot_spec(urdf: Path, simplify: float = 0.0):
+  """The URDF's visual geoms as a free-floating MjSpec (collision geoms dropped);
+  ``simplify`` > 0 merges each STL mesh's vertices on a grid of that many metres."""
   import re
 
   import mujoco
@@ -340,7 +375,7 @@ def _robot_spec(urdf: Path):
     text,
     count=1,
   )
-  assets = {p.name: p.read_bytes() for p in (urdf.parent / "meshes").iterdir()}
+  assets = dict(_mesh_assets(str(urdf.parent / "meshes"), simplify))
   spec = mujoco.MjSpec.from_string(text, assets=assets)
   for g in list(spec.geoms):
     if g.contype or g.conaffinity:
@@ -349,9 +384,19 @@ def _robot_spec(urdf: Path):
   return spec, assets
 
 
-def build_scene(urdf: Path, object_obj: Path, width: int = PANEL_W, height: int = PANEL_H):
+def build_scene(
+  urdf: Path,
+  object_obj: Path,
+  width: int = PANEL_W,
+  height: int = PANEL_H,
+  object_scale: float = 1.0,
+  ghost_objects: int = 0,
+  simplify: float = 0.0,
+):
   """Ground, lights, and a simulated plus a reference copy of robot and object,
-  rendering offscreen at up to ``width`` x ``height``."""
+  rendering offscreen at up to ``width`` x ``height``. ``object_scale`` scales the
+  mesh; ``ghost_objects`` adds that many extra object copies (``kf<k>/object``,
+  geom group 4, e.g. for planner keyframes); ``simplify`` see ``_robot_spec``."""
   import mujoco
 
   spec = mujoco.MjSpec()
@@ -388,9 +433,13 @@ def build_scene(urdf: Path, object_obj: Path, width: int = PANEL_W, height: int 
     group=3,
   )
   assets = {"object.obj": object_obj.read_bytes()}
-  spec.add_mesh(name="object", file="object.obj")
+  spec.add_mesh(name="object", file="object.obj", scale=(object_scale,) * 3)
+  for k in range(ghost_objects):
+    body = world.add_body(name=f"kf{k}/object")
+    body.add_freejoint(name=f"kf{k}/object_root")
+    body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname="object", group=4, rgba=REF_RGBA)
   for side, group in (("sim", 0), ("ref", 2)):
-    robot, robot_assets = _robot_spec(urdf)
+    robot, robot_assets = _robot_spec(urdf, simplify)
     for g in robot.geoms:
       g.group = group
       if side == "ref":

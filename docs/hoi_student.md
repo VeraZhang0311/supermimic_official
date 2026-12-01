@@ -74,6 +74,17 @@ Everything else (per-mode MSE, beta, lr, timings, `HOI/<object>` statistics) goe
 directory's `progress.jsonl`, and every evaluation's full metrics to its
 `eval_checkpoints/iter_*/eval_metrics.json`.
 
+## Videos
+
+`tools/hoi/render_student.py` replays the held-out evaluation with a saved `student.pt` in all three
+modes (`rollout`, cluster GPU), picks clips per object by one mode's verdict (`bundle`, default dense,
+2 passing and 3 failing of 5 per object) and renders them locally with MuJoCo (`render`): one panel
+per mode under a shared camera: the dense panel with the reference as a translucent blue ghost, the
+vr3pt panel with the reference paths of the head and hands over a 1 s window (the last 0.5 s faint,
+the next 0.5 s bright, the seven target slots as dots), the planner panel with its current and past
+keyframes (pelvis with heading, hands, feet, object pose) in yellow. The clips are concatenated after a title card into one `all.mp4`. The replay is a new run of
+the nondeterministic evaluation, so a few verdicts can differ from the in-training one.
+
 ## Evaluation
 
 `StudentEvaluator` reuses `HoiEvaluator` (one world per held-out clip, nominal physics, first allowed
