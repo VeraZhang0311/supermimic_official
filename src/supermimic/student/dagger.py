@@ -35,6 +35,7 @@ from tensordict import TensorDict
 from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
 from supermimic.student import model as M
 from supermimic.student.condition import MODES, StudentInputs, StudentInputsCfg, compact, expand
+from supermimic.student.episodes import EpisodeOutcomes
 from supermimic.student.replay import DaggerReplay
 from supermimic.student.shape import library_shape_points
 from supermimic.student.teacher import Teacher, TeacherCfg
@@ -42,6 +43,38 @@ from supermimic.student.teacher import Teacher, TeacherCfg
 TRAINER_STATE = "trainer_state.pt"
 STUDENT = "student.pt"
 EVAL_CHECKPOINTS = "eval_checkpoints"
+PROGRESS = "progress.jsonl"
+"""Every logged row with the full detail (per-mode MSE, beta, lr, timings, ``HOI/<object>``
+statistics); W&B gets only the dashboard keys."""
+
+# W&B dashboard, laid out like ProtoMotions' multimodal DAgger runs: ``train/``, ``system/``,
+# ``mode/<mode>/`` and ``fail_<mode>/`` (``EpisodeOutcomes``), plus ``eval/<mode>/``.
+EVAL_DASHBOARD = {
+  "success_rate": "body_and_object_pose_pass_rate",
+  "body_pass_rate": "phc_pass_rate",
+  "object_pass_rate": "object_pose_pass_rate",
+  "fell_rate": "fell_rate",
+  "first_fail_s": "first_fail_s",
+  "body_err_m": "body_err_m/mean",
+  "object_pos_err_m": "object_pos_err_m/mean",
+}
+
+
+def eval_dashboard(row: dict, name: str) -> dict[str, float]:
+  """``Eval/<name>/all/...`` of an evaluation row -> ``eval/<name>/...``."""
+  out = {}
+  for new, old in EVAL_DASHBOARD.items():
+    value = row.get(f"Eval/{name}/all/{old}")
+    if value is not None:
+      out[f"eval/{name}/{new}"] = value
+  return out
+
+
+def _gpu_used_mib(device: str) -> float:
+  if not torch.cuda.is_available() or not str(device).startswith("cuda"):
+    return 0.0
+  free, total = torch.cuda.mem_get_info(torch.device(device))
+  return (total - free) / 2**20
 
 
 @dataclass
@@ -79,13 +112,15 @@ class DaggerCfg:
   max_iterations: int = 30000
   seed: int = 42
   log_interval: int = 10
+  outcome_window: int = 100
+  """Iterations whose ended episodes make up the ``mode/`` and ``fail_<mode>/`` rates."""
   save_interval: int = 100
   eval_interval: int = 1000
   eval_teacher: bool = True
   """Play the teacher once through the student's evaluation harness at the start."""
   log_dir: str | None = None
   run_name: str | None = None
-  wandb_project: str = "supermimic_hoi"
+  wandb_project: str = "supermimic_hoi_dagger"
   wandb_mode: str = "online"
 
 
@@ -156,6 +191,7 @@ class DaggerRunner:
     self.gen = torch.Generator(device=device).manual_seed(cfg.seed + 1)
     self.teacher_exec = torch.ones(cfg.num_envs, dtype=torch.bool, device=device)
     self.iteration, self.updates = 0, 0
+    self.outcomes = EpisodeOutcomes(MODES, self.raw.step_dt, cfg.outcome_window, device)
     self._stop = False
     n_params = sum(p.numel() for p in self.student.parameters())
     print(f"[INFO] student: {n_params / 1e6:.1f} M parameters, {cfg.num_envs} worlds, teacher {cfg.teacher.checkpoint}")
@@ -177,7 +213,7 @@ class DaggerRunner:
     beta = self.beta(self.iteration)
     obs = env.get_observations()
     rows, stats = [], {"act_err": torch.zeros(3, device=self.device), "act_n": torch.zeros(3, device=self.device)}
-    ended = {"length": [], "mode": [], "failed": []}
+    reward_sum = torch.zeros((), device=self.device)
     self.student.eval()
     for _ in range(cfg.steps_per_iteration):
       td = self.inputs.observe()
@@ -201,29 +237,30 @@ class DaggerRunner:
       tm = raw.termination_manager
       done = dones.bool()
       truncated = tm.time_outs.bool()
+      reward_sum += rewards.sum()
+      terms = {name: tm.get_term(name) for name in tm.active_terms}
+      self.outcomes.observe(mode, length + 1, done, tm.terminated, terms)
       if self.sampler is not None:
         clip_end = tm.get_term("motion_end").bool()
         weights = self.sampler.record(frames, rewards, done & ~truncated, clip_end, truncated & ~clip_end)
         if weights is not None:
           self.cmd.set_sampling_distribution(weights)
       if bool(done.any()):
-        ended["length"].append(length[done] + 1)
-        ended["mode"].append(mode[done])
-        ended["failed"].append((done & ~truncated)[done])
         self.teacher_exec[done] = torch.rand(int(done.sum()), generator=self.gen, device=self.device) < beta
     rollout = torch.cat(rows, dim=0)
-    out = {"beta": beta, "teacher_exec_frac": float(self.teacher_exec.float().mean())}
+    self.outcomes.end_iteration()
+    # The env's step reward is scaled by dt (mjlab's default): report the weighted
+    # sum of the reward terms per step.
+    scale = raw.step_dt if getattr(raw.reward_manager, "_scale_by_dt", True) else 1.0
+    out = {
+      "beta": beta,
+      "teacher_exec_frac": float(self.teacher_exec.float().mean()),
+      "action_teacher_MSE": float(stats["act_err"].sum() / stats["act_n"].sum().clamp(min=1)),
+      "mean_HOI_reward": float(reward_sum) / (cfg.steps_per_iteration * n) / scale,
+    }
     err = stats["act_err"] / stats["act_n"].clamp(min=1)
     for i, name in enumerate(MODES):
       out[f"action_mse/{name}"] = float(err[i])
-    if ended["length"]:
-      length, mode, failed = (torch.cat(ended[k]) for k in ("length", "mode", "failed"))
-      for i, name in enumerate(MODES):
-        sel = mode == i
-        if bool(sel.any()):
-          out[f"episode/{name}/length_s"] = float(length[sel].float().mean()) * raw.step_dt
-          out[f"episode/{name}/failed"] = float(failed[sel].float().mean())
-          out[f"episode/{name}/count"] = float(sel.sum())
     return rollout, out
 
   # ------------------------------------------------------------------- update
@@ -279,6 +316,7 @@ class DaggerRunner:
       "optimizer": self.optimizer.state_dict(),
       "scheduler": self.scheduler.state_dict(),
       "sampler": None if self.sampler is None else self.sampler.state_dict(),
+      "outcomes": self.outcomes.state_dict(),
       "iteration": self.iteration,
       "updates": self.updates,
       "wandb_run_id": wandb.run.id if wandb.run is not None else None,
@@ -292,6 +330,8 @@ class DaggerRunner:
     if self.sampler is not None and state["sampler"] is not None:
       self.sampler.load_state_dict(state["sampler"])
       self.cmd.set_sampling_distribution(self.sampler._distribution())
+    if state.get("outcomes") is not None:  # absent in states saved before the dashboard
+      self.outcomes.load_state_dict(state["outcomes"])
     self.iteration, self.updates = state["iteration"], state["updates"]
     beta = self.beta(self.iteration)
     self.teacher_exec = torch.rand(self.cfg.num_envs, generator=self.gen, device=self.device) < beta
@@ -330,13 +370,23 @@ class DaggerRunner:
       id=None if state is None else state["wandb_run_id"], resume="allow", mode=cfg.wandb_mode,
     )  # fmt: skip
     previous = signal.signal(signal.SIGTERM, self._request_stop)
+    progress = log_dir / PROGRESS
+
+    def record(row: dict) -> None:
+      with progress.open("a") as f:
+        f.write(json.dumps(row, default=float) + "\n")
+
     if state is None and self.evaluator is not None and cfg.eval_teacher:
       t0 = time.time()
       row = self.evaluator.run_teacher()
       from supermimic.student.evaluate import summary
 
       print(f"[EVAL] {summary(row, 'teacher')} ({time.time() - t0:.0f} s)", flush=True)
-      wandb.log({k: v for k, v in row.items() if not k.endswith("clips_table")}, step=0)
+      dash = eval_dashboard(row, "teacher")
+      wandb.log(dash, step=0)
+      record({"kind": "eval", "train/iteration": 0, **dash})
+      full = {k: v for k, v in row.items() if not k.endswith("clips_table")}
+      (log_dir / "eval_teacher.json").write_text(json.dumps(full, default=float))
     del state
 
     window: dict[str, list[float]] = {}
@@ -353,18 +403,32 @@ class DaggerRunner:
         window.setdefault(k, []).append(v)
 
       if self.iteration % cfg.log_interval == 0:
-        row = {f"Train/{k}": float(np.mean(v)) for k, v in window.items()}
-        row["Train/updates"] = self.updates
-        row["Train/replay"] = self.replay.count
-        row["Train/normalizers_frozen"] = float(self.iteration >= cfg.norm_freeze_iteration)
-        row["Train/samples_per_s"] = cfg.num_envs * cfg.steps_per_iteration * cfg.log_interval / (time.time() - t_log)
-        row.update(self.cmd.log_stats() if hasattr(self.cmd, "log_stats") else {})
-        wandb.log(row, step=self.iteration)
+        mean = {k: float(np.mean(v)) for k, v in window.items()}
+        samples_per_s = cfg.num_envs * cfg.steps_per_iteration * cfg.log_interval / (time.time() - t_log)
+        dash = {
+          "train/iteration": self.iteration,
+          "train/learner_updates": self.updates,
+          "train/loss": mean["loss"],
+          "train/grad_norm": mean["grad_norm"],
+          "train/action_teacher_MSE": mean["action_teacher_MSE"],
+          "train/mean_HOI_reward": mean["mean_HOI_reward"],
+          "system/iteration_s": mean["time/collect_s"] + mean["time/update_s"],
+          "system/GPU_MiB": _gpu_used_mib(self.device),
+          **self.outcomes.metrics(),
+        }
+        detail = {f"Train/{k}": v for k, v in mean.items()}
+        detail["Train/replay"] = self.replay.count
+        detail["Train/normalizers_frozen"] = float(self.iteration >= cfg.norm_freeze_iteration)
+        detail["Train/samples_per_s"] = samples_per_s
+        detail.update(self.cmd.log_stats() if hasattr(self.cmd, "log_stats") else {})
+        wandb.log(dash, step=self.iteration)
+        record({"kind": "train", **dash, **detail})
+        per_mode = "/".join(f"{mean[f'action_mse/{m}']:.3f}" for m in MODES)
+        success = "/".join(f"{dash.get(f'mode/{m}/success_rate', float('nan')):.2f}" for m in MODES)
         print(
-          f"[TRAIN] it {self.iteration} upd {self.updates} loss {row['Train/loss']:.4f} "
-          f"act_mse d/v/p {row.get('Train/action_mse/dense', 0):.3f}/{row.get('Train/action_mse/vr3pt', 0):.3f}/"
-          f"{row.get('Train/action_mse/planner', 0):.3f} beta {row['Train/beta']:.2f} "
-          f"{row['Train/samples_per_s']:.0f} samples/s",
+          f"[TRAIN] it {self.iteration} upd {self.updates} loss {mean['loss']:.4f} "
+          f"act_mse {mean['action_teacher_MSE']:.3f} (d/v/p {per_mode}) reward {mean['mean_HOI_reward']:.3f} "
+          f"success d/v/p {success} beta {mean['beta']:.2f} {samples_per_s:.0f} samples/s",
           flush=True,
         )
         window.clear()
@@ -372,7 +436,9 @@ class DaggerRunner:
 
       if self.evaluator is not None and self.iteration % cfg.eval_interval == 0:
         row = self.evaluate()
-        wandb.log({k: v for k, v in row.items() if not k.endswith("clips_table")}, step=self.iteration)
+        dash = {k: v for name in MODES for k, v in eval_dashboard(row, name).items()}
+        wandb.log(dash, step=self.iteration)
+        record({"kind": "eval", "train/iteration": self.iteration, **dash})
         eval_dir = log_dir / EVAL_CHECKPOINTS / f"iter_{self.iteration:06d}"
         eval_dir.mkdir(parents=True, exist_ok=True)
         torch.save(self._student_payload(), eval_dir / STUDENT)
@@ -380,6 +446,8 @@ class DaggerRunner:
         (eval_dir / "eval_clips.json").write_text(
           json.dumps({k: {"columns": t.columns, "data": t.data} for k, t in tables.items()}, default=str)
         )
+        full = {k: v for k, v in row.items() if not k.endswith("clips_table")}
+        (eval_dir / "eval_metrics.json").write_text(json.dumps(full, default=float))
       if self.iteration % cfg.save_interval == 0 or self._stop or self.iteration == cfg.max_iterations:
         _save_atomic(self._student_payload(), log_dir / STUDENT)
         _save_atomic(self._trainer_state(), state_path)

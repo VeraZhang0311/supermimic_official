@@ -51,6 +51,29 @@ Frames: the library is 50 Hz, one frame per control step. At a decision `cmd.tim
 the next state is scored against, so the current state is frame `time_steps - 1` and a slot `s` frames
 ahead reads frame `time_steps - 1 + s` (clamped to the clip's last frame, its time staying `s · dt`).
 
+## W&B dashboard
+
+Project `supermimic_hoi_dagger`, laid out like ProtoMotions' multimodal DAgger runs
+(`hoi-multimodal-dagger`), one row every 10 iterations (step = iteration):
+
+- `train/`: `action_teacher_MSE` (student vs teacher action on the collected states, all modes),
+  `mean_HOI_reward` (the env reward per step: the weighted sum of all 15 reward terms, body tracking
+  and HOI, without mjlab's dt scaling), `loss`, `grad_norm`, `iteration`, `learner_updates`;
+- `mode/<mode>/`: `success_rate`, `mean_episode_s`, `mean_failed_episode_s`, `episodes` of the
+  training episodes that ended in the last 100 iterations (`EpisodeOutcomes`);
+- `fail_<mode>/<cause>`: each failure cause's share of those episodes. Causes, first match wins, a
+  failure over a coincident end: `bounds` = `nonfinite_state`, `fall` = `anchor_pos` / `anchor_ori`
+  (torso height or tilt off the reference), `tracking` = `bad_object` (object off the reference
+  relative to the torso), `failure_other` = any other failure term; `missing_hands` and
+  `env_termination` have no counterpart in this env and stay 0;
+- `eval/<mode>/` (every 1000 iterations) and `eval/teacher/` (step 0): pass rates, fall rate, mean
+  first-failure time and mean body / object errors on the held-out clips;
+- `system/`: `iteration_s`, `GPU_MiB`.
+
+Everything else (per-mode MSE, beta, lr, timings, `HOI/<object>` statistics) goes to the run
+directory's `progress.jsonl`, and every evaluation's full metrics to its
+`eval_checkpoints/iter_*/eval_metrics.json`.
+
 ## Evaluation
 
 `StudentEvaluator` reuses `HoiEvaluator` (one world per held-out clip, nominal physics, first allowed

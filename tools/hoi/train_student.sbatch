@@ -44,7 +44,10 @@ echo "[$(date)] start $((${SLURM_RESTART_COUNT:-0} + 1)) on $(hostname), driver 
 nvidia-smi -L
 $PY -c "import socket, sys, torch; torch.cuda.is_available() or sys.exit(f'no usable CUDA on {socket.gethostname()}'); torch.zeros(1, device='cuda')"
 mkdir -p "$RUN_DIR"
-[ -e "$RUN_DIR/code.md5" ] || (find src tools tests -name '*.py' | sort | xargs md5sum > "$RUN_DIR/code.md5")
+# code.md5: the code of the first start; later starts (resumes) get their own file.
+md5=$RUN_DIR/code.md5
+[ -e "$md5" ] && md5=$RUN_DIR/code-$SLURM_JOB_ID-$((${SLURM_RESTART_COUNT:-0} + 1)).md5
+find src tools tests -name '*.py' | sort | xargs md5sum > "$md5"
 nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader -l 60 \
   >> "${SLURM_JOB_NAME}-${SLURM_JOB_ID}-gpu.csv" &
 $PY src/supermimic/scripts/train_student.py \
