@@ -79,7 +79,8 @@ directory's `progress.jsonl`, and every evaluation's full metrics to its
 
 `tools/hoi/render_student.py` replays the held-out evaluation with a saved `student.pt` in all three
 modes (`rollout`, cluster GPU), picks clips per object by one mode's verdict (`bundle`, default dense,
-2 passing and 3 failing of 5 per object) and renders them locally with MuJoCo (`render`): one panel
+2 passing and 3 failing of 5 per object; `--select all` takes the clips that pass in the most modes)
+and renders them locally with MuJoCo (`render`): one panel
 per mode under a shared camera: the dense panel with the reference as a translucent blue ghost, the
 vr3pt panel with the reference paths of the head and hands over a 1 s window (the last 0.5 s faint,
 the next 0.5 s bright, the seven target slots as dots), the planner panel with its current and past

@@ -11,7 +11,13 @@ and both hands) of the reference and of the robot, and the planner's keyframes
 
 ``bundle`` (where ``scene.mjb`` loads) picks ``--per-type`` clips per object type by one
 mode's verdicts (``--select``, default dense): ``--passes`` passing, the rest failing
-(``render_eval.choose``), and cuts them into a small portable bundle.
+(``render_eval.choose``); ``--select all`` instead takes the clips that pass in the most
+modes (``choose_across``), ``--fails`` of them per object those passing in the fewest.
+It cuts them into a small portable bundle. Panels follow the
+rollout's modes: any whose name starts with ``planner`` is drawn as a planner (e.g. a
+merged rollout with ``planner_nohold`` and ``planner_hold`` side by side); a gated one
+(``--gate-max-holds``) shows whether its final keyframe was reached, its holds, its own
+reference time and the holds so far.
 
 ``render`` (any machine with MuJoCo, Pillow and ffmpeg) draws each clip as three panels
 under one camera: each mode's robot and object. The dense panel (``--ref-overlay``) adds
@@ -33,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import subprocess
 import sys
 import time
@@ -51,7 +58,10 @@ ERRORS = (
   "body_err_m", "left_hand_err_m", "right_hand_err_m", "object_pos_err_m",
   "object_ori_err_deg", "joint_rmse_rad",
 )  # fmt: skip
-VERDICT_KEYS = ("scored", "body_and_object_pose_pass", "phc_pass", "object_pose_pass", "fell", "first_fail_s")
+VERDICT_KEYS = (
+  "scored", "body_and_object_pose_pass", "phc_pass", "object_pose_pass", "body_and_object_position_pass", "fell",
+  "first_fail_s", "gate_completed", "gate_holds", "gate_reached", "gate_checked",
+)  # fmt: skip
 DATASET_SCALE = {"hoi_retarget": 0.83, "ultra": 1.0}
 """Object scale per source dataset (hoi_share README); checked against the library."""
 
@@ -77,7 +87,14 @@ def rollout(args) -> None:
 
   from supermimic.scripts.train_utils import setup_device
   from supermimic.student import model as M
-  from supermimic.student.condition import FOOT_BODIES, MODES, STANDARD_STEPS, VIRTUAL_BODIES, StudentInputsCfg
+  from supermimic.student.condition import (
+    FOOT_BODIES,
+    MODES,
+    STANDARD_STEPS,
+    VIRTUAL_BODIES,
+    KeyframeGate,
+    StudentInputsCfg,
+  )
   from supermimic.student.dagger import DaggerCfg, DaggerRunner, load_student
   from supermimic.student.evaluate import StudentEvaluator, summary
   from supermimic.student.teacher import TeacherCfg
@@ -148,11 +165,14 @@ def rollout(args) -> None:
   ev.kf_index = [0, names.index("left_hand"), names.index("right_hand"), *(names.index(b) for b in FOOT_BODIES)]
 
   modes = args.modes.split(",")
+  gate = None
+  if args.gate_max_holds is not None:
+    gate = KeyframeGate(args.gate_hand_m, args.gate_object_m, args.gate_rewind_s, args.gate_max_holds)
   saved, report = {}, {}
   for mode in modes:
     ev.frames = {k: [] for k in FRAME_KEYS}
     t0 = time.time()
-    row = ev.run_student(student, MODES.index(mode))
+    row = ev.run_student(student, MODES.index(mode), gate)
     print(f"[EVAL] replay {summary(row, mode)} ({time.time() - t0:.0f} s)", flush=True)
     for k, v in (*ev.frames.items(), *ev.recorded.items()):
       saved[f"{mode}/{k}"] = torch.stack(v).cpu().numpy()
@@ -185,12 +205,36 @@ def rollout(args) -> None:
     "kf_bodies": [inp.body_names[i] for i in ev.kf_index],
     "feet": list(FOOT_BODIES),
     "modes": report,
+    "gate": None if gate is None else vars(gate),
   }
   (out / "eval.json").write_text(json.dumps(meta, indent=1))
   print(f"saved {out}")
 
 
 # ---------------------------------------------------------------- bundle
+
+
+def modes_passed(clips: dict[str, list[dict]], i: int) -> tuple[int, int]:
+  """In how many modes clip ``i`` passes: body and object pose, then body and the
+  object's position only (0 where an older eval.json lacks the verdict)."""
+  pose = sum(bool(c[i]["body_and_object_pose_pass"]) for c in clips.values())
+  return pose, sum(bool(c[i].get("body_and_object_position_pass")) for c in clips.values())
+
+
+def choose_across(clips: dict[str, list[dict]], per_type: int, seed: int, fails: int = 0) -> list[int]:
+  """Indices of ``per_type`` clips per type, scored in every mode, those passing in the
+  most modes first (``modes_passed``), ties in random order; failing clips only fill up.
+  ``fails`` of them are instead the clips passing in the fewest modes, after the others."""
+  rng = random.Random(seed)
+  first = next(iter(clips.values()))
+  picked = []
+  for t in sorted({c["type"] for c in first}, key=[c["type"] for c in first].index):
+    idx = [i for i, c in enumerate(first) if c["type"] == t and all(R.scored(m[i]) for m in clips.values())]
+    rng.shuffle(idx)
+    ranked = sorted(idx, key=lambda i: modes_passed(clips, i), reverse=True)
+    best = ranked[: max(per_type - fails, 0)]
+    picked += best + [i for i in reversed(ranked) if i not in best][:fails]
+  return picked
 
 
 def bundle(args) -> None:
@@ -234,10 +278,14 @@ def bundle(args) -> None:
   lib = Path(ev["eval_lib"]) / "hoi"
   variants = {v["name"]: v for v in json.loads((lib / "variants.json").read_text())["variants"]}
   clips = {m: ev["modes"][m]["clips"] for m in modes}
-  picks = R.choose(clips[args.select], args.per_type, args.passes, args.seed)
+  across = args.select == "all"
+  if across:
+    picks = choose_across(clips, args.per_type, args.seed, args.fails)
+  else:
+    picks = R.choose(clips[args.select], args.per_type, args.passes, args.seed)
   index, objects = [], {}
   for order, c in enumerate(picks):
-    base = clips[args.select][c]
+    base = clips[modes[0] if across else args.select][c]
     valid = np.stack([z[f"{m}/valid"][:, c] for m in modes])  # (M, T)
     frames = np.nonzero(valid.any(0))[0]
     vf = valid[:, frames]
@@ -254,7 +302,7 @@ def bundle(args) -> None:
       rows = frames[np.maximum.accumulate(np.where(v, np.arange(len(frames)), 0))]
       rec |= pose(f"{m}/", z[f"{m}/qpos"][rows, c].astype(np.float64))
       rec[f"{m}/valid"] = v
-      for k in (*ERRORS, "vr_sim", "kf_body", "kf_pelvis_quat", "kf_object", "kf_valid", "kf_remaining_s"):
+      for k in (*ERRORS, "vr_sim", "kf_body", "kf_pelvis_quat", "kf_object", "kf_valid", "kf_remaining_s", "ref_time_s"):
         rec[f"{m}/{k}"] = z[f"{m}/{k}"][rows, c]
     dataset = base["clip"].split(":")[0]
     variant = f"{base['type']}_{dataset}"
@@ -263,7 +311,10 @@ def bundle(args) -> None:
     if variant not in objects:
       verts = np.load(lib / "objects" / variant / "verts.npy")
       objects[variant] = {"type": base["type"], "dataset": dataset, "extent": (verts.max(0) - verts.min(0)).tolist()}
-    tag = "pass" if base["body_and_object_pose_pass"] else "fail"
+    if across:
+      tag = f"{modes_passed(clips, c)[0]}of{len(modes)}"
+    else:
+      tag = "pass" if base["body_and_object_pose_pass"] else "fail"
     name = f"{order + 1:02d}_{base['type']}_{tag}_{base['clip'].split('/')[-1].split(':')[-1]}"
     np.savez_compressed(dst / "clips" / f"{name}.npz", dt=z["dt"], **names, **rec)
     index.append({
@@ -273,7 +324,8 @@ def bundle(args) -> None:
     })  # fmt: skip
   meta = {k: ev[k] for k in ("student", "iteration", "teacher", "eval_lib", "slots", "vr_points", "kf_bodies")}
   meta |= {
-    "label": args.label, "select": args.select, "modes": modes, "objects": objects, "clips": index,
+    "label": args.label, "select": args.select, "modes": modes, "objects": objects, "clips": index, "note": args.note,
+    "fails": args.fails,
     "scalars": {m: {k: v for k, v in ev["modes"][m]["scalars"].items() if "/all/" in k} for m in modes},
   }  # fmt: skip
   (dst / "index.json").write_text(json.dumps(meta, indent=1))
@@ -284,18 +336,30 @@ def bundle(args) -> None:
 
 PW, PH = 640, 640  # one mode's panel
 TOP, TITLE_H, FOOT_H = 52, 40, 62
-CANVAS = (3 * PW, TOP + TITLE_H + PH + FOOT_H)
+CANVAS_H = TOP + TITLE_H + PH + FOOT_H
 GHOST_RGBA = (0.30, 0.62, 1.0, 0.32)  # the reference
 VR_RGB = ((1.0, 0.84, 0.25), (1.0, 0.42, 0.82), (0.38, 0.95, 0.56))  # head, left hand, right hand
 VR_NAMES = ("yellow head", "pink L hand", "green R hand")
 KF_RGB = (1.0, 0.84, 0.25)
 X264 = ("libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p")
-MODE_TITLE = {"dense": "DENSE", "vr3pt": "VR 3-POINT", "planner": "PLANNER"}
+MODE_TITLE = {
+  "dense": "DENSE", "vr3pt": "VR 3-POINT", "planner": "PLANNER", "planner_nohold": "PLANNER, NO HOLD",
+  "planner_hold": "PLANNER + HOLD",
+}  # fmt: skip
 
 
-def _encoder(out: Path, fps: float):
+def _canvas(modes) -> tuple[int, int]:
+  return (len(modes) * PW, CANVAS_H)
+
+
+def _planner(mode: str) -> bool:
+  """Panels drawn as a planner: ``planner`` and variants such as ``planner_hold``."""
+  return mode.startswith("planner")
+
+
+def _encoder(out: Path, fps: float, size: tuple[int, int]):
   return subprocess.Popen(
-    ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{CANVAS[0]}x{CANVAS[1]}",
+    ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}",
      "-r", f"{fps:g}", "-i", "-", "-an", "-c:v", *X264, "-movflags", "+faststart", str(out)],
     stdin=subprocess.PIPE,
   )  # fmt: skip
@@ -385,13 +449,13 @@ def _draw_vr(scene, z, i, slots, window: tuple[int, int]) -> None:
     _sphere(scene, z["vr3pt/vr_sim"][i, p], 0.026, (1.0, 1.0, 1.0, 1.0))
 
 
-def _draw_keyframes(scene, z, i) -> None:
+def _draw_keyframes(scene, z, i, mode: str = "planner") -> None:
   """Planner keyframes: pelvis (with a heading arrow), hands and feet joined to the
   pelvis, the object's origin; the current one bright, past ones faint."""
   import mujoco
 
-  body, quat = z["planner/kf_body"][i], z["planner/kf_pelvis_quat"][i]
-  obj, valid = z["planner/kf_object"][i], z["planner/kf_valid"][i]
+  body, quat = z[f"{mode}/kf_body"][i], z[f"{mode}/kf_pelvis_quat"][i]
+  obj, valid = z[f"{mode}/kf_object"][i], z[f"{mode}/kf_valid"][i]
   for k in reversed(range(len(valid))):
     if not valid[k]:
       continue
@@ -423,7 +487,9 @@ def render_clip(
   z = dict(np.load(bundle_dir / "clips" / f"{clip['name']}.npz"))
   n, dt = len(z["ref_time_s"]), float(z["dt"])
   window = _vr_split(vr_window, slots, dt)
-  kf_n = z["planner/kf_valid"].shape[1] if "planner" in modes else 0
+  planners = [m for m in modes if _planner(m)]
+  kf_n = z[f"{planners[0]}/kf_valid"].shape[1] if planners else 0
+  canvas = _canvas(modes)
   info = meta["objects"][clip["variant"]]
   model = R.build_scene(urdf, objects / f"{clip['type']}.obj", PW, PH, _object_scale(objects, info), kf_n, simplify)
   data = mujoco.MjData(model)
@@ -449,25 +515,35 @@ def render_clip(
   for m in modes:
     opt = mujoco.MjvOption()
     opt.geomgroup[:] = 0
-    opt.geomgroup[[0, 3, *([2] if m in ref_overlay else []), *([4] if m == "planner" else [])]] = 1
+    opt.geomgroup[[0, 3, *([2] if m in ref_overlay else []), *([4] if _planner(m) else [])]] = 1
     options[m] = opt
   renderer = mujoco.Renderer(model, height=PH, width=PW, max_geom=8000)
   fonts = R._fonts()
-  verdict = {}
+  verdict, holds_so_far = {}, {}
   for m in modes:
     v = clip["verdicts"][m]
+    if v.get("gate_completed") is not None:  # gated: the clock may go back, so no "failed at"
+      ok = bool(v["gate_completed"])
+      text = (f"Done {'YES' if ok else 'NO'}  Holds {int(v['gate_holds'])}  Keyframes {int(v['gate_reached'])}/"
+              f"{int(v['gate_checked'])}  Fell {'YES' if v['fell'] else 'no'}")  # fmt: skip
+      verdict[m] = (ok, text, None)
+      back = np.diff(z[f"{m}/ref_time_s"]) < -1e-6
+      holds_so_far[m] = np.cumsum(np.r_[False, back & z[f"{m}/valid"][1:]])
+      continue
     ok = bool(v["body_and_object_pose_pass"])
-    text = "   ".join(f"{k} {'PASS' if v[key] else 'FAIL'}" for k, key in
-                      (("Both", "body_and_object_pose_pass"), ("Body", "phc_pass"), ("Object", "object_pose_pass")))  # fmt: skip
-    verdict[m] = (ok, text + f"   Fell {'YES' if v['fell'] else 'no'}", v["first_fail_s"])
+    shown = [("Both", "body_and_object_pose_pass"), ("Body", "phc_pass"), ("Object", "object_pose_pass")]
+    if v.get("body_and_object_position_pass") is not None:
+      shown.insert(1, ("Both pos-only", "body_and_object_position_pass"))
+    text = "  ".join(f"{k} {'PASS' if v[key] else 'FAIL'}" for k, key in shown)
+    verdict[m] = (ok, text + f"  Fell {'YES' if v['fell'] else 'no'}", v["first_fail_s"])
   kind = "手接触" if clip["kind"] == "hand" else "脚接触"
   head = f"{number:02d}/{total}   {R.TYPE_ZH.get(clip['type'], '')} {clip['type']}   |   {kind}   |   {clip['name'].split('_', 3)[-1]}"
   t_end = float(z["ref_time_s"][-1])
-  ff = _encoder(out, 1 / dt)
+  ff = _encoder(out, 1 / dt, canvas)
   fk_err = 0.0
   try:
     for i in range(n):
-      frame = Image.new("RGB", CANVAS, R.BG)
+      frame = Image.new("RGB", canvas, R.BG)
       contact = z["ref_hand_contact"][i]
       for col, m in enumerate(modes):
         for side, prefix in (("sim", f"{m}/"), ("ref", "ref_")):
@@ -477,8 +553,8 @@ def render_clip(
           data.qpos[objs[side] : objs[side] + 3] = z[f"{prefix}object_pos"][i]
           data.qpos[objs[side] + 3 : objs[side] + 7] = z[f"{prefix}object_quat"][i]
         for k, adr in enumerate(kf_adr):
-          shown = m == "planner" and bool(z["planner/kf_valid"][i, k])
-          data.qpos[adr : adr + 7] = z["planner/kf_object"][i, k] if shown else (0, 0, -50, 1, 0, 0, 0)
+          shown = _planner(m) and bool(z[f"{m}/kf_valid"][i, k])
+          data.qpos[adr : adr + 7] = z[f"{m}/kf_object"][i, k] if shown else (0, 0, -50, 1, 0, 0, 0)
           model.geom_rgba[kf_geoms[k]] = (*KF_RGB, 0.42 if k == 0 else 0.16)
         mujoco.mj_kinematics(model, data)
         fk_err = max(
@@ -494,15 +570,18 @@ def render_clip(
         renderer.update_scene(data, camera=cam, scene_option=options[m])
         if m == "vr3pt":
           _draw_vr(renderer.scene, z, i, slots, window)
-        if m == "planner":
-          _draw_keyframes(renderer.scene, z, i)
+        if _planner(m):
+          _draw_keyframes(renderer.scene, z, i, m)
         frame.paste(Image.fromarray(renderer.render()), (col * PW, TOP + TITLE_H))
       draw = ImageDraw.Draw(frame)
       t = float(z["ref_time_s"][i])
-      right = f"{meta['label']}   |   {t:.2f} / {t_end:.2f} s"
-      size = _fit(draw, head, fonts, (24, 20, 18, 16), CANVAS[0] - 60 - draw.textlength(right, font=fonts[18]))
+      if holds_so_far:  # panels run on their own (rewound) clocks: show the wall time
+        right = f"{meta['label']}   |   {i * dt:.2f} / {(n - 1) * dt:.2f} s"
+      else:
+        right = f"{meta['label']}   |   {t:.2f} / {t_end:.2f} s"
+      size = _fit(draw, head, fonts, (24, 20, 18, 16), canvas[0] - 60 - draw.textlength(right, font=fonts[18]))
       draw.text((18, 10 + (24 - size) // 2), head, font=fonts[size], fill="#eff6ff")
-      draw.text((CANVAS[0] - 18 - draw.textlength(right, font=fonts[18]), 13), right, font=fonts[18], fill=R.TEXT)
+      draw.text((canvas[0] - 18 - draw.textlength(right, font=fonts[18]), 13), right, font=fonts[18], fill=R.TEXT)
       for col, m in enumerate(modes):
         x = col * PW
         ok, text, first = verdict[m]
@@ -511,7 +590,8 @@ def render_clip(
         draw.text((tx, TOP + 6), text, font=fonts[_fit(draw, text, fonts, (16, 14), x + PW - 10 - tx)], fill=R.OK_C if ok else R.BAD_C)
         y = TOP + TITLE_H + PH + 6
         if not z[f"{m}/valid"][i]:
-          now = "simulation diverged: holding the last state"
+          # Panels end together unless gated: there a stop is usually the clip's end.
+          now = f"{'episode ended' if m in holds_so_far else 'simulation diverged'}: holding the last state"
         else:
           now = (
             f"body {z[f'{m}/body_err_m'][i] * 100:.1f} cm   hands {z[f'{m}/left_hand_err_m'][i] * 100:.1f} / "
@@ -526,15 +606,18 @@ def render_clip(
           legend = (
             f"{', '.join(VR_NAMES)}: last {window[0] * dt:.1f} s faint, next {window[1] * dt:.1f} s bright; white = robot"
           )
-        elif m == "planner":
-          legend = f"yellow = keyframe in {float(z['planner/kf_remaining_s'][i]):.2f} s, faint = past keyframes"
+        elif _planner(m) and m in holds_so_far:
+          legend = (f"yellow = keyframe in {float(z[f'{m}/kf_remaining_s'][i]):.2f} s   |   reference at "
+                    f"{float(z[f'{m}/ref_time_s'][i]):.2f} s   |   held {int(holds_so_far[m][i])}x so far")  # fmt: skip
+        elif _planner(m):
+          legend = f"yellow = keyframe in {float(z[f'{m}/kf_remaining_s'][i]):.2f} s, faint = past keyframes"
         elif m in ref_overlay:
           legend = "blue = reference   |   red hands = reference in contact"
         else:
           legend = ""
         draw.text((x + 14, y + 26), legend, font=fonts[_fit(draw, legend, fonts, (16, 14), PW - 24)], fill=R.DIM)
-      for x in (PW, 2 * PW):
-        draw.line((x, TOP, x, CANVAS[1]), fill="#516377", width=2)
+      for x in range(PW, canvas[0], PW):
+        draw.line((x, TOP, x, canvas[1]), fill="#516377", width=2)
       ff.stdin.write(np.asarray(frame).tobytes())
       if i in (0, n // 2, n - 1):
         frame.save(out.with_name(f"{out.stem}_{i:04d}.jpg"), quality=92)
@@ -554,40 +637,58 @@ def title_card(
   fonts = R._fonts()
   dt = 1 / fps
   behind, ahead = _vr_split(vr_window, meta["slots"], dt)
-  frame = Image.new("RGB", CANVAS, R.BG)
+  modes = meta["modes"]
+  canvas = _canvas(modes)
+  frame = Image.new("RGB", canvas, R.BG)
   draw = ImageDraw.Draw(frame)
   lines = [
     (f"{meta['label']}: held-out eval replay, modes side by side", 28, "#eff6ff"),
     ("", 16, R.TEXT),
   ]
-  for m in meta["modes"]:
+  for m in [] if meta.get("note") else modes:
     s = meta["scalars"][m]
     clips = s[f"Eval/{m}/all/clips"] - s.get(f"Eval/{m}/all/unscored_clips", 0.0)
     both = s[f"Eval/{m}/all/body_and_object_pose_pass_rate"]
+    pos = s.get(f"Eval/{m}/all/body_and_object_position_pass_rate")
+    pos = "" if pos is None else f"   both pos-only {pos * clips:.0f}/{clips:.0f}"
     lines.append((
-      f"{MODE_TITLE.get(m, m):12s} both pass {both * clips:.0f}/{clips:.0f}   body {s[f'Eval/{m}/all/phc_pass_rate']:.2f}"
+      f"{MODE_TITLE.get(m, m):12s} both pass {both * clips:.0f}/{clips:.0f}{pos}   body {s[f'Eval/{m}/all/phc_pass_rate']:.2f}"
       f"   object {s[f'Eval/{m}/all/object_pose_pass_rate']:.2f}   fell {s[f'Eval/{m}/all/fell_rate']:.2f}", 20, R.TEXT,
     ))  # fmt: skip
   per = {}
   for c in meta["clips"]:
     per.setdefault(c["type"], []).append(c)
-  n_pass = sum(c["verdicts"][meta["select"]]["body_and_object_pose_pass"] for c in meta["clips"])
-  lines += [
-    ("", 16, R.TEXT),
-    (f"{len(meta['clips'])} clips, {len(per)} objects x {max(len(v) for v in per.values())}, chosen by the "
-     f"{meta['select']} verdict: {n_pass} pass, {len(meta['clips']) - n_pass} fail (each panel shows its own verdict)", 18, R.TEXT),
-    (f"{', '.join(ref_overlay)}: blue ghost = reference (hands red while it labels contact); orange = simulated object",
-     18, R.DIM),
-    (f"vr3pt: reference paths of head / hands over {vr_window:g} s (last {behind * dt:.1f} s faint, next {ahead * dt:.1f} s "
-     "bright), dots = the 7 target slots, white = robot", 18, R.DIM),
-    ("planner: yellow = current keyframe (pelvis + heading, hands, feet, object), faint = past keyframes", 18, R.DIM),
-    (f"student {meta['student']}", 14, R.DIM),
-  ]  # fmt: skip
+  head = f"{len(meta['clips'])} clips, {len(per)} objects x {max(len(v) for v in per.values())}"
+  if meta["select"] == "all":
+    n = len(meta["modes"])
+    counts = [sum(sum(bool(c["verdicts"][m]["body_and_object_pose_pass"]) for m in meta["modes"]) == k
+                  for c in meta["clips"]) for k in range(n, -1, -1)]  # fmt: skip
+    rule = "those passing (both) in the most modes"
+    if meta.get("fails"):
+      rule = f"{rule}, then {meta['fails']} passing in the fewest"
+    chosen = f"{head}, per object {rule}: " + ", ".join(f"{k} in {n - j} of {n}" for j, k in enumerate(counts) if k)
+  else:
+    n_pass = sum(c["verdicts"][meta["select"]]["body_and_object_pose_pass"] for c in meta["clips"])
+    chosen = (f"{head}, chosen by the {meta['select']} verdict: {n_pass} pass, "
+              f"{len(meta['clips']) - n_pass} fail (each panel shows its own verdict)")  # fmt: skip
+  if meta.get("note"):  # the note says how the clips were chosen
+    lines += [(text, 18, R.TEXT) for text in meta["note"]] + [("", 16, R.TEXT)]
+  else:
+    lines += [("", 16, R.TEXT), (chosen, 18, R.TEXT)]
+  if any(m in ref_overlay for m in modes):
+    lines.append((f"{', '.join(ref_overlay)}: blue ghost = reference (hands red while it labels contact); orange = simulated object",
+                  18, R.DIM))  # fmt: skip
+  if "vr3pt" in modes:
+    lines.append((f"vr3pt: reference paths of head / hands over {vr_window:g} s (last {behind * dt:.1f} s faint, next "
+                  f"{ahead * dt:.1f} s bright), dots = the 7 target slots, white = robot", 18, R.DIM))  # fmt: skip
+  if any(_planner(m) for m in modes):
+    lines.append(("planner: yellow = current keyframe (pelvis + heading, hands, feet, object), faint = past keyframes", 18, R.DIM))
+  lines.append((f"student {meta['student']}", 14, R.DIM))
   y = 150
   for text, size, color in lines:
     draw.text((80, y), text, font=fonts[size], fill=color)
     y += size + 16
-  ff = _encoder(out, fps)
+  ff = _encoder(out, fps, canvas)
   try:
     raw = np.asarray(frame).tobytes()
     for _ in range(round(seconds * fps)):
@@ -657,14 +758,22 @@ def main() -> None:
   r.add_argument("--modes", default="dense,vr3pt,planner")
   r.add_argument("--num-envs", type=int, default=128, help="training-env worlds (only for the teacher's context)")
   r.add_argument("--out", required=True)
+  r.add_argument("--gate-max-holds", type=int, help="gate the planner's keyframes on completion (0: only measure)")
+  r.add_argument("--gate-hand-m", type=float, default=0.15)
+  r.add_argument("--gate-object-m", type=float, default=0.15)
+  r.add_argument("--gate-rewind-s", type=float, default=1.0)
   b = sub.add_parser("bundle")
   b.add_argument("--out", required=True, help="the rollout's output directory")
   b.add_argument("--bundle", required=True)
   b.add_argument("--label", default="", help="shown on every video, e.g. the checkpoint")
-  b.add_argument("--select", default="dense", help="the mode whose verdicts choose the clips")
+  b.add_argument(
+    "--select", default="dense", help="the mode whose verdicts choose the clips; all: the clips passing in the most modes"
+  )
   b.add_argument("--per-type", type=int, default=5)
   b.add_argument("--passes", type=int, default=2)
+  b.add_argument("--fails", type=int, default=0, help="with --select all: per object, clips passing in the fewest modes")
   b.add_argument("--seed", type=int, default=42)
+  b.add_argument("--note", action="append", help="title card line in place of the per-mode summary (repeatable)")
   v = sub.add_parser("render")
   v.add_argument("--bundle", required=True)
   v.add_argument("--videos", required=True, help="output directory")
