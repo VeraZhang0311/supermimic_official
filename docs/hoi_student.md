@@ -101,3 +101,14 @@ every frame (`phc_pass`) and the object is never more than 0.2 m or 45° off for
 0.3 s rule to the object position alone, ignoring its orientation. Report with every evaluation: the
 phc pass rate, both pass rates (pose and position only), and the mean body and object position
 errors.
+
+Completion-gated planner (evaluation only, `KeyframeGate`; `eval_student.py --gate-max-holds N`,
+`render_student.py rollout --gate-max-holds N`): at a keyframe's deadline (the final one a frame
+early) the keyframe counts as reached when the worse hand is within 0.15 m of its hands and the object
+within 0.15 m of its position. A missed keyframe is held up to N times: the reference clock goes back
+1 s (not before the newest past keyframe or the episode start), so the countdown runs again and every
+input is of a kind the student saw in training; then the next keyframe comes regardless. Scoring follows
+the rewound clock, so the usual verdicts still fail a clip that falls behind once. The gate adds per
+clip and per object `gate/completed_rate` (final keyframe reached), `gate/clean_rate` (every keyframe
+reached), `gate/keyframe_reach_rate` (at all) and `gate/keyframe_first_rate` (at the first deadline),
+`gate/holds_per_clip` and `gate/time_ratio`. N = 0 only measures: the ungated planner's numbers.

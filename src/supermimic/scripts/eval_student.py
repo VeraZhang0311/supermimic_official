@@ -5,6 +5,10 @@
 
 One JSON line per evaluation: checkpoint, mode, repeat, the ``Eval/<mode>/all/...``
 scalars and per-clip verdicts / errors, as ``repeat_eval.py`` writes for the teacher.
+
+``--gate-max-holds N`` gates the planner's keyframes on completion
+(``supermimic.student.condition.KeyframeGate``; N = 0 only measures) and adds the
+``gate`` settings and per-clip ``gate_*`` lists to each line.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ def _record(row: dict, name: str) -> dict:
     "object_pos_err": [err(c["object_pos_err_m/mean"]) for c in clips],
     "object_ori_err": [err(c["object_ori_err_deg/mean"]) for c in clips],
     "hand_err": [(err(c["left_hand_err_m/mean"]) + err(c["right_hand_err_m/mean"])) / 2 for c in clips],
+    **{k: [c[k] for c in clips] for k in clips[0] if k.startswith("gate_")},
   }
 
 
@@ -48,11 +53,15 @@ def main() -> None:
   ap.add_argument("--modes", default="dense,vr3pt,planner")
   ap.add_argument("--num-envs", type=int, default=128, help="training-env worlds (only for the teacher's context)")
   ap.add_argument("--out", required=True)
+  ap.add_argument("--gate-max-holds", type=int, help="gate the planner's keyframes (0: only measure)")
+  ap.add_argument("--gate-hand-m", type=float, default=0.15)
+  ap.add_argument("--gate-object-m", type=float, default=0.15)
+  ap.add_argument("--gate-rewind-s", type=float, default=1.0)
   ap.add_argument("students", nargs="*")
   args = ap.parse_args()
 
   from supermimic.scripts.train_utils import setup_device
-  from supermimic.student.condition import MODES
+  from supermimic.student.condition import MODES, KeyframeGate
   from supermimic.student.dagger import DaggerCfg, DaggerRunner, load_student
   from supermimic.student.evaluate import summary
   from supermimic.student.teacher import TeacherCfg
@@ -73,13 +82,18 @@ def main() -> None:
       f.write(json.dumps(rec) + "\n")
     print(f"[REPEAT] {summary(row, 'teacher')} #{rep} ({time.time() - t0:.0f} s)", flush=True)
   modes = [MODES.index(m) for m in args.modes.split(",")]
+  gate = None
+  if args.gate_max_holds is not None:
+    gate = KeyframeGate(args.gate_hand_m, args.gate_object_m, args.gate_rewind_s, args.gate_max_holds)
   for path in args.students:
     student = load_student(path, device)
     for mode in modes:
       for rep in range(args.repeats):
         t0 = time.time()
-        row = ev.run_student(student, mode)
+        row = ev.run_student(student, mode, gate)
         rec = {"ckpt": path, "mode": MODES[mode], "rep": rep, **_record(row, MODES[mode])}
+        if gate is not None:
+          rec["gate"] = vars(gate)
         with out.open("a") as f:
           f.write(json.dumps(rec) + "\n")
         print(f"[REPEAT] {path} {summary(row, MODES[mode])} #{rep} ({time.time() - t0:.0f} s)", flush=True)

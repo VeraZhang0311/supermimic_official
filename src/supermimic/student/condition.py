@@ -21,6 +21,10 @@ the replay draws its update batches with the same quotas):
              past keyframes at time = deadline - now <= 0 (root waypoint slots
              1..H, cartesian slots 1..H, past object tokens).
 
+Evaluation can gate the planner's keyframes on completion (``KeyframeGate``): a
+keyframe missed at its deadline is held and the reference clock goes back, instead
+of the next one coming regardless.
+
 All modes: the proprio history (10 frames) and the sensed object pose history
 (10 frames) with student-only sensor noise, and the object's 128 local surface
 points. Every pose is in the current torso heading frame with the current torso
@@ -95,6 +99,68 @@ class StudentInputsCfg:
   """Student-only sensor noise (proprio and object pose); off in evaluation."""
 
 
+@dataclass
+class KeyframeGate:
+  """Evaluation only (planner worlds): advance a keyframe when it is reached.
+
+  At its deadline a keyframe counts as reached when the robot's worse hand (the
+  virtual hand bodies) is within ``hand_m`` of the keyframe's hands and the object
+  within ``object_m`` of the keyframe's object position. A missed keyframe is held
+  up to ``max_holds`` times: the reference clock goes back ``rewind_s`` (not before
+  the newest past keyframe or the episode's start) and the countdown runs again, so
+  every input stays of the kind the student saw in training. After that the next
+  keyframe comes as without a gate. ``max_holds = 0`` only measures. The final
+  keyframe (the clip's last frame) is checked one frame early, at the last decision
+  before motion_end. Scoring follows the rewound clock.
+  """
+
+  hand_m: float = 0.15
+  object_m: float = 0.15
+  rewind_s: float = 1.0
+  max_holds: int = 3
+
+
+GATE_STATS = ("checked", "first", "reached", "holds", "final_seen", "completed")
+"""Per world: keyframes settled (reached, or out of holds), reached at the first
+deadline, reached at all, holds, whether the final keyframe was settled, and reached."""
+
+
+class GateState:
+  """Per-world counters of ``KeyframeGate``."""
+
+  def __init__(self, n: int, max_holds: int, device):
+    self.max_holds = max_holds
+    self.tries = torch.zeros(n, dtype=torch.long, device=device)
+    self.stats = {k: torch.zeros(n, dtype=torch.long, device=device) for k in GATE_STATS}
+
+  def reset(self, ids: torch.Tensor) -> None:
+    self.tries[ids] = 0
+    for v in self.stats.values():
+      v[ids] = 0
+
+  def update(self, ids: torch.Tensor, reached: torch.Tensor, final: torch.Tensor) -> torch.Tensor:
+    """Count the deadline checks of worlds ``ids``; returns which of them hold."""
+    s, tries = self.stats, self.tries[ids]
+    hold = ~reached & (tries < self.max_holds)
+    settled = ~hold
+    s["checked"][ids] += settled.long()
+    s["reached"][ids] += reached.long()
+    s["first"][ids] += (reached & (tries == 0)).long()
+    s["holds"][ids] += hold.long()
+    s["final_seen"][ids] |= (final & settled).long()
+    s["completed"][ids] |= (final & reached).long()
+    self.tries[ids] = torch.where(hold, tries + 1, 0)
+    return hold
+
+
+def rewind_target(
+  deadline: torch.Tensor, newest_past: torch.Tensor, past_valid: torch.Tensor, start: torch.Tensor, frames: int
+) -> torch.Tensor:
+  """The frame a held keyframe's countdown restarts from: ``frames`` before the
+  deadline, but not before the newest past keyframe (or, without one, the episode's start)."""
+  return torch.maximum(deadline - frames, torch.where(past_valid, newest_past, start))
+
+
 def rot6(q: torch.Tensor) -> torch.Tensor:
   """ProtoMotions' tan-norm 6D rotation: the rotated x and z axes (wxyz input)."""
   m = matrix_from_quat(q)
@@ -149,8 +215,8 @@ class StudentInputs:
 
   ``observe()`` is called once per control step, before the action. Worlds whose
   episode just started (``episode_length_buf == 0``) draw a new mode first.
-  ``forced_mode`` and ``all_visible`` serve the evaluation (clean inputs, every
-  planner part visible with rotation).
+  ``forced_mode``, ``all_visible`` and ``gate`` serve the evaluation (clean inputs,
+  every planner part visible with rotation, keyframes gated on completion).
   """
 
   def __init__(
@@ -162,6 +228,7 @@ class StudentInputs:
     seed: int = 42,
     forced_mode: int | None = None,
     all_visible: bool = False,
+    gate: KeyframeGate | None = None,
   ):
     if cfg.keyframe_rule not in KEYFRAME_RULES:
       raise ValueError(f"keyframe_rule must be one of {sorted(KEYFRAME_RULES)}")
@@ -206,6 +273,9 @@ class StudentInputs:
     self.past_deadline = torch.zeros(n, h, dtype=torch.long, device=dev)
     self.past_valid = torch.zeros(n, h, dtype=torch.bool, device=dev)
     self.live = torch.zeros(n, dtype=torch.bool, device=dev)
+    self.episode_start = torch.zeros(n, dtype=torch.long, device=dev)  # global frame
+    self.gate = gate
+    self.gate_state = None if gate is None else GateState(n, gate.max_holds, dev)
     self.object_bias = torch.zeros(n, 6, device=dev)
     steps, dim = model_cfg.proprio_steps, model_cfg.proprio_dim
     self.proprio = torch.zeros(n, steps, dim, device=dev)
@@ -242,6 +312,9 @@ class StudentInputs:
     self.past_valid[ids] = False
     self.past_deadline[ids] = 0
     self.live[ids] = True
+    self.episode_start[ids] = t[ids]
+    if self.gate_state is not None:
+      self.gate_state.reset(ids)
 
   def _draw_deadline(self, ids: torch.Tensor, t: torch.Tensor, clip_last: torch.Tensor) -> torch.Tensor:
     slow_range, fast_range = KEYFRAME_RULES[self.cfg.keyframe_rule]
@@ -254,8 +327,12 @@ class StudentInputs:
 
   def _advance(self, t: torch.Tensor, clip_last: torch.Tensor) -> None:
     """Planner worlds past their deadline draw the next one; a replaced keyframe
-    becomes the newest past one (a deadline capped at the clip end never moves)."""
-    ids = torch.nonzero((self.mode == PLANNER) & (self.deadline <= t)).flatten()
+    becomes the newest past one (a deadline capped at the clip end never moves).
+    With a gate, a missed keyframe may be held instead (``KeyframeGate``)."""
+    due = (self.mode == PLANNER) & (self.deadline <= t)
+    if self.gate is not None:
+      due = self._gate(due, t, clip_last)
+    ids = torch.nonzero(due).flatten()
     if len(ids) == 0:
       return
     old = self.deadline[ids].clone()
@@ -267,6 +344,43 @@ class StudentInputs:
       self.past_deadline[rows] = torch.cat([old[moved, None], self.past_deadline[rows, :-1]], dim=1)
       self.past_valid[rows] = torch.cat([torch.ones_like(self.past_valid[rows, :1]), self.past_valid[rows, :-1]], dim=1)
     self.live[ids] = True
+
+  def _gate(self, due: torch.Tensor, t: torch.Tensor, clip_last: torch.Tensor) -> torch.Tensor:
+    """Check the keyframes at their deadline (the final one a frame early), hold the
+    missed ones that have holds left by moving the reference clock back, and return
+    the worlds that go on to their next keyframe."""
+    planner = self.mode == PLANNER
+    final = planner & (self.deadline >= clip_last) & (t + 1 >= clip_last) & (self.gate_state.stats["final_seen"] == 0)
+    due = (due & (self.deadline < clip_last)) | final
+    ids = torch.nonzero(due).flatten()
+    if len(ids) == 0:
+      return due
+    hold = self.gate_state.update(ids, self._reached(ids), final[ids])
+    held = ids[hold]
+    if len(held):
+      h = self.cfg.keyframe_history
+      newest = self.past_deadline[held, 0] if h else self.episode_start[held]
+      valid = self.past_valid[held, 0] if h else torch.zeros_like(held, dtype=torch.bool)
+      frames = round(self.gate.rewind_s / self.dt)
+      back = rewind_target(self.deadline[held], newest, valid, self.episode_start[held], frames)
+      self.cmd.set_time_steps(held, back + 1)  # the current state now belongs to frame ``back``
+    due[ids[hold]] = False
+    due &= ~final  # the final keyframe has no next one
+    return due
+
+  def _reached(self, ids: torch.Tensor) -> torch.Tensor:
+    """Whether worlds ``ids`` have their worse hand and the object within the gate's
+    distances of the current keyframe."""
+    d, origins = self.robot.data, self.env.scene.env_origins[ids]
+    parent = self.virtual_parent[1:]  # the hands (VIRTUAL_BODIES: head, left hand, right hand)
+    ppos = d.body_link_pos_w[ids][:, parent] - origins[:, None]
+    pquat = d.body_link_quat_w[ids][:, parent]
+    hands = ppos + quat_apply(pquat, self.virtual_offset[1:].expand_as(ppos))
+    ref, _, _ = self._bodies(self.deadline[ids, None])
+    hand_err = (hands - ref[:, 0, self.hands]).norm(dim=-1).amax(-1)
+    obj = self.cmd.object.data.root_link_pos_w[ids] - origins
+    obj_err = (obj - self.lib.object_pos_w[self.deadline[ids]]).norm(dim=-1)
+    return (hand_err <= self.gate.hand_m) & (obj_err <= self.gate.object_m)
 
   # ------------------------------------------------------------------- sensing
 
@@ -352,6 +466,7 @@ class StudentInputs:
     if len(started):
       self._start_episodes(started, t, clip_last)
     self._advance(t, clip_last)
+    t = self.cmd.time_steps - 1  # a gate may have moved the clock back
     planner = self.mode == PLANNER
     remaining = (self.deadline - t).clamp(min=0).float() * self.dt
 

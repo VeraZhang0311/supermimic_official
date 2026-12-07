@@ -7,6 +7,10 @@ clean inputs (no sensor noise), every planner part visible with its rotation and
 zero flow init noise, as ProtoMotions' keyframe evaluation does. The planner
 deadlines follow the training rule from a fixed seed. The same evaluator plays the
 teacher (``run_teacher``) to check the harness against its repeat evaluations.
+
+``run_student(..., gate=KeyframeGate(...))`` gates the planner's keyframes on
+completion (``supermimic.student.condition.KeyframeGate``) and adds per clip
+``gate_*`` fields and per group ``gate/*`` scalars (``summarize_gate``).
 """
 
 from __future__ import annotations
@@ -19,7 +23,14 @@ import numpy as np
 import torch
 
 from supermimic.hoi.evaluate import EVAL_SEED, HoiEvaluator
-from supermimic.student.condition import MODES, StudentInputs, StudentInputsCfg
+from supermimic.student.condition import (
+  GATE_STATS,
+  KEYFRAME_RULES,
+  MODES,
+  KeyframeGate,
+  StudentInputs,
+  StudentInputsCfg,
+)
 
 if TYPE_CHECKING:
   from supermimic.student.model import FlowStudent
@@ -56,8 +67,9 @@ class StudentEvaluator(HoiEvaluator):
     return _rename(super().run(), "teacher")
 
   @torch.inference_mode()
-  def run_student(self, student: FlowStudent, mode: int) -> dict:
-    """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner)."""
+  def run_student(self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None) -> dict:
+    """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner), the planner's
+    keyframes gated on completion when ``gate`` is given."""
     import wandb
 
     env, raw = self.env, self.env.unwrapped
@@ -66,8 +78,9 @@ class StudentEvaluator(HoiEvaluator):
     was_training = student.training
     student.eval()
     inputs = StudentInputs(
-      raw, self.inputs_cfg, student.cfg, self.shape_points, seed=EVAL_SEED + mode, forced_mode=mode, all_visible=True
-    )
+      raw, self.inputs_cfg, student.cfg, self.shape_points, seed=EVAL_SEED + mode, forced_mode=mode, all_visible=True,
+      gate=gate,
+    )  # fmt: skip
     self.inputs = inputs  # read by recording subclasses (tools/hoi/render_student.py)
     env.reset()
     n = env.num_envs
@@ -75,7 +88,14 @@ class StudentEvaluator(HoiEvaluator):
     diverged = torch.zeros_like(active)
     rec = {k: [] for k in (*self._diagnostics(), "pelvis_drop_m", "ref_time_s", "valid")}
     origins = raw.scene.env_origins
-    for _ in range(self.max_steps):
+    steps = self.max_steps
+    if gate is not None:
+      # Each hold replays at most rewind_s; keyframes come at least the rule's shortest interval apart.
+      shortest = min(lo for lo, _ in KEYFRAME_RULES[self.inputs_cfg.keyframe_rule])
+      keyframes = self.max_steps // max(1, round(shortest / self.dt)) + 1
+      steps += gate.max_holds * round(gate.rewind_s / self.dt) * keyframes
+      stats = {k: torch.zeros(n, dtype=torch.long, device=raw.device) for k in GATE_STATS}
+    for _ in range(steps):
       if not bool(active.any()):
         break
       action = student.act(inputs.observe())
@@ -86,15 +106,72 @@ class StudentEvaluator(HoiEvaluator):
       diverged |= active & ~finite
       valid = active & ~dones.bool() & finite
       self._record(rec, valid, robot, obj, origins)
+      if gate is not None:  # a world that just ended keeps its counters until its next observe()
+        ended = active & ~valid
+        for k in GATE_STATS:
+          stats[k] = torch.where(ended, inputs.gate_state.stats[k], stats[k])
       active &= valid
     student.train(was_training)
-    return _rename(self._report(rec, diverged.cpu().numpy(), wandb), MODES[mode])
+    if gate is None:
+      return _rename(self._report(rec, diverged.cpu().numpy(), wandb), MODES[mode])
+    for k in GATE_STATS:  # worlds still playing when the step budget ran out
+      stats[k] = torch.where(active, inputs.gate_state.stats[k], stats[k])
+    scored = torch.stack(rec["valid"]).sum(0).cpu().numpy()
+    extra = _gate_fields({k: v.cpu().numpy() for k, v in stats.items()}, scored, self.clip_frames - self.start_frame)
+    row = self._report(rec, diverged.cpu().numpy(), wandb, extra)
+    row |= {f"Eval/{k}": v for k, v in summarize_gate(self.last_clips).items()}
+    return _rename(row, MODES[mode])
 
   @staticmethod
   def _diagnostics() -> tuple[str, ...]:
     from supermimic.hoi.evaluate import DIAGNOSTICS
 
     return DIAGNOSTICS
+
+
+GATE_FIELDS = (
+  "gate_checked", "gate_first", "gate_reached", "gate_holds", "gate_completed", "gate_clean", "gate_time_ratio",
+)  # fmt: skip
+
+
+def _gate_fields(stats: dict[str, np.ndarray], scored_frames: np.ndarray, frames: np.ndarray) -> list[dict]:
+  """Per clip: keyframes settled / reached first time / reached, holds, whether the final
+  keyframe was reached (``completed``), and every keyframe too (``clean``), and the
+  scored frames over the ungated count (the clip's frames from its start, less the last)."""
+  out = []
+  for c in range(len(scored_frames)):
+    checked, reached = int(stats["checked"][c]), int(stats["reached"][c])
+    completed = bool(stats["completed"][c])
+    out.append({
+      "gate_checked": checked, "gate_first": int(stats["first"][c]), "gate_reached": reached,
+      "gate_holds": int(stats["holds"][c]), "gate_completed": completed,
+      "gate_clean": completed and reached == checked,
+      "gate_time_ratio": float(scored_frames[c]) / max(1, int(frames[c]) - 1),
+    })  # fmt: skip
+  return out
+
+
+def summarize_gate(clips: list[dict]) -> dict[str, float]:
+  """``<group>/gate/<stat>`` over the scored clips (groups as ``summarize``): the
+  completed and clean rates, the fraction of keyframes reached at all and at the first
+  deadline, holds per clip and the mean time ratio."""
+  groups: dict[str, list[dict]] = {"all": clips}
+  for c in clips:
+    groups.setdefault(c["type"], []).append(c)
+    groups.setdefault(c["kind"], []).append(c)
+  out: dict[str, float] = {}
+  for g, all_cs in groups.items():
+    cs = [c for c in all_cs if c["scored"]]
+    if not cs:
+      continue
+    checked = max(1, sum(c["gate_checked"] for c in cs))
+    out[f"{g}/gate/completed_rate"] = float(np.mean([c["gate_completed"] for c in cs]))
+    out[f"{g}/gate/clean_rate"] = float(np.mean([c["gate_clean"] for c in cs]))
+    out[f"{g}/gate/keyframe_reach_rate"] = sum(c["gate_reached"] for c in cs) / checked
+    out[f"{g}/gate/keyframe_first_rate"] = sum(c["gate_first"] for c in cs) / checked
+    out[f"{g}/gate/holds_per_clip"] = float(np.mean([c["gate_holds"] for c in cs]))
+    out[f"{g}/gate/time_ratio"] = float(np.mean([c["gate_time_ratio"] for c in cs]))
+  return out
 
 
 def _rename(row: dict, name: str) -> dict:
@@ -113,4 +190,11 @@ def summary(row: dict, name: str) -> str:
     f"object {row.get(f'{g}/object_pose_pass_rate', np.nan):.2f}, fell {row.get(f'{g}/fell_rate', np.nan):.2f}, "
     f"body err {row.get(f'{g}/body_err_m/mean', np.nan):.3f} m, "
     f"object err {row.get(f'{g}/object_pos_err_m/mean', np.nan):.3f} m"
+  ) + (
+    f", gate: completed {row[f'{g}/gate/completed_rate'] * clips:.0f}/{clips:.0f}, clean "
+    f"{row[f'{g}/gate/clean_rate'] * clips:.0f}/{clips:.0f}, keyframes reached {row[f'{g}/gate/keyframe_reach_rate']:.2f} "
+    f"(first {row[f'{g}/gate/keyframe_first_rate']:.2f}), holds {row[f'{g}/gate/holds_per_clip']:.1f}/clip, "
+    f"time x{row[f'{g}/gate/time_ratio']:.2f}"
+    if f"{g}/gate/completed_rate" in row
+    else ""
   )

@@ -237,6 +237,7 @@ class HoiEvaluator:
     lib = self.cmd.lib
     self.start_frame = (lib.bin_start[lib.clip_first_bin] - self.clip_frame0).cpu().numpy()
     self.max_steps = int((ends - starts).max()) + 2
+    self.clip_frames = ends - starts
     self.meta = self._clip_meta(library, len(ends))
 
   @staticmethod
@@ -329,13 +330,15 @@ class HoiEvaluator:
     rec["ref_time_s"].append((t - self.clip_frame0[clip]).float() * self.dt)
     rec["valid"].append(valid)
 
-  def _report(self, rec, diverged: np.ndarray, wandb) -> dict:
+  def _report(self, rec, diverged: np.ndarray, wandb, extra: list[dict] | None = None) -> dict:
+    """``Eval/...`` scalars and the clips table; ``extra`` adds per-clip fields (as columns)."""
     arrays = {k: torch.stack(v).cpu().numpy() for k, v in rec.items()}  # (T, N)
     valid = arrays.pop("valid")
+    extra = extra or [{} for _ in self.meta]
     clips = []
     for c, meta in enumerate(self.meta):
       m = valid[:, c]
-      info = {**meta, "start_frame": int(self.start_frame[c]), "scored_frames": int(m.sum())}
+      info = {**meta, "start_frame": int(self.start_frame[c]), "scored_frames": int(m.sum()), **extra[c]}
       if m.any():
         series = {k: arrays[k][m, c] for k in (*DIAGNOSTICS, "pelvis_drop_m")}
         ref_t = arrays["ref_time_s"][m, c]
@@ -350,6 +353,7 @@ class HoiEvaluator:
             "object_pose_pass", "body_and_object_pose_pass", "object_position_pass",
             "body_and_object_position_pass", "fell", "first_fail_s", "fall_s", "body_err_m/mean",
             "object_pos_err_m/mean", "object_ori_err_deg/mean", "left_hand_err_m/mean", "right_hand_err_m/mean",
-            "joint_rmse_rad/mean", "action_saturation/mean"]
+            "joint_rmse_rad/mean", "action_saturation/mean", *extra[0]]
     out["Eval/clips_table"] = wandb.Table(columns=cols, data=[[c[k] for k in cols] for c in clips])
+    self.last_clips = clips  # the per-clip records behind the table, for subclasses
     return out

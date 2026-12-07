@@ -1,4 +1,4 @@
-"""Geometry of the student's inputs and the object shape points."""
+"""Geometry of the student's inputs, the object shape points and the planner's keyframe gate."""
 
 from __future__ import annotations
 
@@ -8,7 +8,14 @@ import numpy as np
 import torch
 from mjlab.utils.lab_api.math import quat_from_euler_xyz
 
-from supermimic.student.condition import heading_inverse, pose9, root_payload, rot6
+from supermimic.student.condition import (
+  GateState,
+  heading_inverse,
+  pose9,
+  rewind_target,
+  root_payload,
+  rot6,
+)
 from supermimic.student.shape import farthest_point_sample, union_surface_points
 
 
@@ -69,3 +76,55 @@ def test_union_surface_drops_points_inside_other_hulls(tmp_path):
   assert len(pts) > 3000  # a quarter of the area lies inside the other cube
   fps = farthest_point_sample(torch.from_numpy(pts), 32)
   assert fps.shape == (32, 3) and torch.equal(fps, farthest_point_sample(torch.from_numpy(pts), 32))
+
+
+def test_gate_holds_a_missed_keyframe_until_its_holds_run_out():
+  g = GateState(3, max_holds=2, device="cpu")
+  ids = torch.tensor([0, 1, 2])
+  no = torch.tensor([False, False, False])
+  # World 0 reaches its keyframe at once, world 1 on its second try, world 2 never.
+  assert g.update(ids, torch.tensor([True, False, False]), no).tolist() == [False, True, True]
+  assert g.update(ids[1:], torch.tensor([True, False]), no[1:]).tolist() == [False, True]
+  assert g.update(ids[2:], torch.tensor([False]), no[2:]).tolist() == [False]  # out of holds: moves on
+  s = {k: v.tolist() for k, v in g.stats.items()}
+  assert s["checked"] == [1, 1, 1] and s["reached"] == [1, 1, 0] and s["first"] == [1, 0, 0]
+  assert s["holds"] == [0, 1, 2] and g.tries.tolist() == [0, 0, 0]
+  # The final keyframe: reached completes the clip; missed without holds only settles it.
+  final = torch.tensor([True, True, True])
+  g.update(ids, torch.tensor([True, False, False]), final)
+  assert g.stats["completed"].tolist() == [1, 0, 0] and g.stats["final_seen"].tolist() == [1, 0, 0]
+  g.reset(torch.tensor([0]))
+  assert all(int(v[0]) == 0 for v in g.stats.values())
+
+
+def test_gate_with_no_holds_only_measures():
+  g = GateState(2, max_holds=0, device="cpu")
+  hold = g.update(torch.tensor([0, 1]), torch.tensor([True, False]), torch.tensor([False, True]))
+  assert hold.tolist() == [False, False]
+  assert g.stats["checked"].tolist() == [1, 1] and g.stats["final_seen"].tolist() == [0, 1]
+  assert g.stats["completed"].tolist() == [0, 0]
+
+
+def test_rewind_stops_at_the_newest_past_keyframe_or_the_start():
+  deadline = torch.tensor([200, 200, 200])
+  past = torch.tensor([120, 180, 0])
+  valid = torch.tensor([True, True, False])
+  start = torch.tensor([100, 100, 170])
+  assert rewind_target(deadline, past, valid, start, 50).tolist() == [150, 180, 170]
+
+
+def test_gate_fields_and_summary():
+  from supermimic.student.evaluate import _gate_fields, summarize_gate
+
+  stats = {
+    "checked": np.array([4, 5]), "first": np.array([4, 2]), "reached": np.array([4, 4]),
+    "holds": np.array([0, 3]), "final_seen": np.array([1, 1]), "completed": np.array([1, 1]),
+  }  # fmt: skip
+  fields = _gate_fields(stats, scored_frames=np.array([99, 300]), frames=np.array([100, 200]))
+  assert [f["gate_clean"] for f in fields] == [True, False]  # clip 1 gave up on one keyframe
+  assert fields[0]["gate_time_ratio"] == 1.0 and fields[1]["gate_time_ratio"] == 300 / 199
+  clips = [{"type": "box", "kind": "hand", "scored": True, **f} for f in fields]
+  out = summarize_gate(clips + [{"type": "box", "kind": "hand", "scored": False}])
+  assert out["all/gate/completed_rate"] == 1.0 and out["all/gate/clean_rate"] == 0.5
+  assert out["box/gate/keyframe_reach_rate"] == 8 / 9 and out["hand/gate/keyframe_first_rate"] == 6 / 9
+  assert out["all/gate/holds_per_clip"] == 1.5
