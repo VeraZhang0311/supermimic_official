@@ -379,10 +379,15 @@ class FlowStudent(nn.Module):
       a = a + (x0 - a) / max(1.0 - step * dt, dt) * dt
     return a
 
-  def act(self, td: TensorDict) -> torch.Tensor:
-    """Deterministic action: the sampler from zero noise."""
+  def act(self, td: TensorDict, noise_scale: float = 0.0) -> torch.Tensor:
+    """The sampler from ``noise_scale`` x N(0, I): zero noise (deterministic) by default;
+    1 is the noise the flow-matching loss trains from."""
     td = td.clone(False)
-    td[INIT_NOISE] = torch.zeros(td.batch_size[0], self.cfg.action_dim, device=td[PROPRIO].device)
+    shape = (td.batch_size[0], self.cfg.action_dim)
+    dev = td[PROPRIO].device
+    td[INIT_NOISE] = torch.zeros(shape, device=dev)
+    if noise_scale > 0:  # forward() multiplies by init_noise_scale
+      td[INIT_NOISE] = torch.randn(shape, device=dev) * (noise_scale / self.cfg.init_noise_scale)
     return self(td)
 
   def loss(

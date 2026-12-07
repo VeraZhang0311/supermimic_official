@@ -3,7 +3,8 @@ the modes side by side (dense | vr3pt | planner) into one video.
 
 ``rollout`` (cluster, GPU) loads a saved ``student.pt`` and plays every held-out clip
 once per mode exactly as the in-training evaluation does
-(``StudentEvaluator.run_student``). Per mode it saves every world's simulated and
+(``StudentEvaluator.run_student``; ``--init-noise-scale`` samples each action from
+random flow init noise instead of zero). Per mode it saves every world's simulated and
 reference state, the per-frame errors and the per-clip verdicts, the VR points (head
 and both hands) of the reference and of the robot, and the planner's keyframes
 (current and past: pelvis pose, hands, feet, object pose), plus the scene model
@@ -172,7 +173,7 @@ def rollout(args) -> None:
   for mode in modes:
     ev.frames = {k: [] for k in FRAME_KEYS}
     t0 = time.time()
-    row = ev.run_student(student, MODES.index(mode), gate)
+    row = ev.run_student(student, MODES.index(mode), gate, args.init_noise_scale)
     print(f"[EVAL] replay {summary(row, mode)} ({time.time() - t0:.0f} s)", flush=True)
     for k, v in (*ev.frames.items(), *ev.recorded.items()):
       saved[f"{mode}/{k}"] = torch.stack(v).cpu().numpy()
@@ -206,6 +207,7 @@ def rollout(args) -> None:
     "feet": list(FOOT_BODIES),
     "modes": report,
     "gate": None if gate is None else vars(gate),
+    "init_noise_scale": args.init_noise_scale,
   }
   (out / "eval.json").write_text(json.dumps(meta, indent=1))
   print(f"saved {out}")
@@ -325,7 +327,7 @@ def bundle(args) -> None:
   meta = {k: ev[k] for k in ("student", "iteration", "teacher", "eval_lib", "slots", "vr_points", "kf_bodies")}
   meta |= {
     "label": args.label, "select": args.select, "modes": modes, "objects": objects, "clips": index, "note": args.note,
-    "fails": args.fails,
+    "fails": args.fails, "init_noise_scale": ev.get("init_noise_scale", 0.0),
     "scalars": {m: {k: v for k, v in ev["modes"][m]["scalars"].items() if "/all/" in k} for m in modes},
   }  # fmt: skip
   (dst / "index.json").write_text(json.dumps(meta, indent=1))
@@ -675,6 +677,9 @@ def title_card(
     lines += [(text, 18, R.TEXT) for text in meta["note"]] + [("", 16, R.TEXT)]
   else:
     lines += [("", 16, R.TEXT), (chosen, 18, R.TEXT)]
+  if meta.get("init_noise_scale"):
+    lines.append((f"every action sampled from {meta['init_noise_scale']:g} x N(0, I) flow init noise "
+                  "(the eval recipe starts from zero noise)", 18, R.TEXT))  # fmt: skip
   if any(m in ref_overlay for m in modes):
     lines.append((f"{', '.join(ref_overlay)}: blue ghost = reference (hands red while it labels contact); orange = simulated object",
                   18, R.DIM))  # fmt: skip
@@ -758,6 +763,7 @@ def main() -> None:
   r.add_argument("--modes", default="dense,vr3pt,planner")
   r.add_argument("--num-envs", type=int, default=128, help="training-env worlds (only for the teacher's context)")
   r.add_argument("--out", required=True)
+  r.add_argument("--init-noise-scale", type=float, default=0.0, help="flow init noise x N(0, I); 0 = deterministic")
   r.add_argument("--gate-max-holds", type=int, help="gate the planner's keyframes on completion (0: only measure)")
   r.add_argument("--gate-hand-m", type=float, default=0.15)
   r.add_argument("--gate-object-m", type=float, default=0.15)

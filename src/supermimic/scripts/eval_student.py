@@ -57,6 +57,8 @@ def main() -> None:
   ap.add_argument("--gate-hand-m", type=float, default=0.15)
   ap.add_argument("--gate-object-m", type=float, default=0.15)
   ap.add_argument("--gate-rewind-s", type=float, default=1.0)
+  ap.add_argument("--init-noise-scale", type=float, default=0.0, help="flow init noise x N(0, I); 0 = deterministic")
+  ap.add_argument("--denoise-steps", type=int, help="Euler steps of the flow sampler (default: the checkpoint's)")
   ap.add_argument("students", nargs="*")
   args = ap.parse_args()
 
@@ -87,11 +89,15 @@ def main() -> None:
     gate = KeyframeGate(args.gate_hand_m, args.gate_object_m, args.gate_rewind_s, args.gate_max_holds)
   for path in args.students:
     student = load_student(path, device)
+    if args.denoise_steps:
+      student.cfg.num_denoise_steps = args.denoise_steps
     for mode in modes:
       for rep in range(args.repeats):
         t0 = time.time()
-        row = ev.run_student(student, mode, gate)
-        rec = {"ckpt": path, "mode": MODES[mode], "rep": rep, **_record(row, MODES[mode])}
+        row = ev.run_student(student, mode, gate, args.init_noise_scale)
+        rec = {"ckpt": path, "mode": MODES[mode], "rep": rep, "init_noise_scale": args.init_noise_scale}
+        rec["denoise_steps"] = student.cfg.num_denoise_steps
+        rec |= _record(row, MODES[mode])
         if gate is not None:
           rec["gate"] = vars(gate)
         with out.open("a") as f:

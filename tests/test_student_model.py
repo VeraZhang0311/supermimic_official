@@ -79,6 +79,12 @@ def test_shapes_and_determinism():
   assert a.shape == (6, cfg.action_dim) and torch.isfinite(a).all()
   assert torch.equal(a, model.act(td))
   assert model.encode_cond(td).shape == (6, cfg.d_model)
+  torch.manual_seed(0)
+  noisy = model.act(td, noise_scale=1.0)
+  torch.manual_seed(0)
+  z = torch.randn(6, cfg.action_dim)  # the start act() draws, before init_noise_scale
+  assert torch.allclose(noisy, model(td.clone(False).set(M.INIT_NOISE, z / cfg.init_noise_scale)))
+  assert not torch.equal(noisy, a)
 
 
 def test_hidden_inputs_do_not_change_the_feature():

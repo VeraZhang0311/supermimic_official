@@ -67,9 +67,12 @@ class StudentEvaluator(HoiEvaluator):
     return _rename(super().run(), "teacher")
 
   @torch.inference_mode()
-  def run_student(self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None) -> dict:
+  def run_student(
+    self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None, noise_scale: float = 0.0
+  ) -> dict:
     """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner), the planner's
-    keyframes gated on completion when ``gate`` is given."""
+    keyframes gated on completion when ``gate`` is given, each action sampled from
+    ``noise_scale`` x N(0, I) flow init noise (0: the deterministic recipe)."""
     import wandb
 
     env, raw = self.env, self.env.unwrapped
@@ -98,7 +101,7 @@ class StudentEvaluator(HoiEvaluator):
     for _ in range(steps):
       if not bool(active.any()):
         break
-      action = student.act(inputs.observe())
+      action = student.act(inputs.observe(), noise_scale)
       _, _, dones, _ = env.step(action)
       finite = torch.isfinite(robot.data.root_link_pos_w).all(-1) & torch.isfinite(obj.data.root_link_pos_w).all(-1)
       if "nonfinite_state" in tm.active_terms:
