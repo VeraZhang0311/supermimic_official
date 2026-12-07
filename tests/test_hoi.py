@@ -337,9 +337,25 @@ class TestEvalScoring:
     from supermimic.hoi.evaluate import score_clip
 
     ori = np.full(100, 180.0)  # upside down, position perfect
-    assert not score_clip(
-      _series(100, object_ori_err_deg=ori), np.arange(100) * self.DT, self.DT, False
-    )["object_pose_pass"]
+    out = score_clip(_series(100, object_ori_err_deg=ori), np.arange(100) * self.DT, self.DT, False)
+    assert not out["object_pose_pass"] and not out["body_and_object_pose_pass"]
+    assert out["object_position_pass"] and out["body_and_object_position_pass"]
+
+  def test_object_position_verdict_keeps_the_0p3_s_rule(self):
+    from supermimic.hoi.evaluate import score_clip
+
+    pos = np.zeros(100)
+    pos[10:25] = 0.3  # 15 frames = 0.30 s
+    assert score_clip(_series(100, object_pos_err_m=pos), np.arange(100) * self.DT, self.DT, False)[
+      "object_position_pass"
+    ]
+    pos[10:26] = 0.3  # 16 frames
+    out = score_clip(_series(100, object_pos_err_m=pos), np.arange(100) * self.DT, self.DT, False)
+    assert not out["object_position_pass"] and not out["body_and_object_position_pass"]
+    body = np.zeros(100)
+    body[40] = 0.51
+    out = score_clip(_series(100, body_err_m=body), np.arange(100) * self.DT, self.DT, False)
+    assert out["object_position_pass"] and not out["body_and_object_position_pass"]
 
   def test_fall_needs_0p3_s_below_the_reference(self):
     from supermimic.hoi.evaluate import score_clip
@@ -360,6 +376,7 @@ class TestEvalScoring:
 
     out = score_clip(_series(10), np.arange(10) * self.DT, self.DT, diverged=True)
     assert not out["phc_pass"] and not out["object_pose_pass"] and out["fell"]
+    assert not out["object_position_pass"] and not out["body_and_object_position_pass"]
 
   def test_summary_groups_by_object_and_kind(self):
     from supermimic.hoi.evaluate import score_clip, summarize
@@ -375,6 +392,8 @@ class TestEvalScoring:
     ]
     out = summarize(clips)
     assert out["all/phc_pass_rate"] == pytest.approx(2 / 3)
+    assert out["all/object_position_pass_rate"] == 1.0
+    assert out["all/body_and_object_position_pass_rate"] == pytest.approx(2 / 3)
     assert out["largebox/phc_pass_rate"] == pytest.approx(0.5)
     assert out["foot/phc_pass_rate"] == 0.0 and out["hand/clips"] == 2
     assert out["all/body_err_m/mean"] == pytest.approx(1 / 3)
@@ -396,6 +415,7 @@ class TestEvalScoring:
     out = summarize(clips)
     assert out["all/clips"] == 3 and out["all/unscored_clips"] == 2
     assert out["all/body_and_object_pose_pass_rate"] == 1.0
+    assert out["all/body_and_object_position_pass_rate"] == 1.0
     assert out["all/body_err_m/mean"] == 0.0
     assert out["largebox/unscored_clips"] == 1 and out["largebox/phc_pass_rate"] == 1.0
     # A group with no scored clip reports only its counts.

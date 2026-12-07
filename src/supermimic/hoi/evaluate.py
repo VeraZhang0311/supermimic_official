@@ -12,6 +12,10 @@ there (``HoiMotionCommandCfg.start_penetration``). Each clip gets:
                              (full rotation angle, a 180-degree flip counts as
                              180) for longer than 0.3 s
   body_and_object_pose_pass  both
+  object_position_pass       the object position alone is never off by > 0.2 m
+                             for longer than 0.3 s (orientation ignored)
+  body_and_object_position_pass
+                             phc_pass and object_position_pass
   fell                       the pelvis stays > 0.3 m below the reference's for
                              0.3 s
 
@@ -64,6 +68,11 @@ DIAGNOSTICS = (
   "object_ori_err_deg", "joint_rmse_rad", "action_saturation",
 )  # fmt: skip
 KEEP_TERMINATIONS = ("time_out", "motion_end", "nonfinite_state")
+PASS_KEYS = (
+  "phc_pass", "object_pose_pass", "body_and_object_pose_pass", "object_position_pass",
+  "body_and_object_position_pass", "fell",
+)  # fmt: skip
+"""Per-clip verdicts; ``summarize`` turns each into ``<group>/<key>_rate``."""
 
 
 def hoi_eval_env_cfg(
@@ -106,18 +115,22 @@ def score_clip(series: dict[str, np.ndarray], ref_time_s: np.ndarray, dt: float,
   body = series["body_err_m"]
   phc_fail = np.nonzero(body > BODY_FAIL_M)[0]
   phc_at = int(phc_fail[0]) if len(phc_fail) else None
-  off = (series["object_pos_err_m"] > OBJECT_POS_FAIL_M) | (series["object_ori_err_deg"] > OBJECT_ORI_FAIL_DEG)
-  obj_at = _runs_at_least(off, int(math.floor(OBJECT_FAIL_S / dt + 1e-9)) + 1)  # longer than 0.3 s
+  pos_off = series["object_pos_err_m"] > OBJECT_POS_FAIL_M
+  off = pos_off | (series["object_ori_err_deg"] > OBJECT_ORI_FAIL_DEG)
+  obj_frames = int(math.floor(OBJECT_FAIL_S / dt + 1e-9)) + 1  # longer than 0.3 s
+  obj_at = _runs_at_least(off, obj_frames)
   fall_at = _runs_at_least(series["pelvis_drop_m"] > FALL_DROP_M, int(math.ceil(FALL_S / dt - 1e-9)))
   out = {
     "scored": True,
     "phc_pass": phc_at is None and not diverged,
     "object_pose_pass": obj_at is None and not diverged,
+    "object_position_pass": _runs_at_least(pos_off, obj_frames) is None and not diverged,
     "fell": fall_at is not None or diverged,
     "diverged": diverged,
     "seconds": len(body) * dt,
   }
   out["body_and_object_pose_pass"] = out["phc_pass"] and out["object_pose_pass"]
+  out["body_and_object_position_pass"] = out["phc_pass"] and out["object_position_pass"]
   fails = [i for i in (phc_at, obj_at) if i is not None]
   out["first_fail_s"] = float(ref_time_s[min(fails)]) if fails else None
   out["fall_s"] = float(ref_time_s[fall_at]) if fall_at is not None else None
@@ -132,7 +145,8 @@ def unscored_clip() -> dict:
   """Verdicts and diagnostics of a clip that ended before any frame was scored: none."""
   out = {
     "scored": False, "phc_pass": None, "object_pose_pass": None, "body_and_object_pose_pass": None,
-    "fell": None, "diverged": False, "seconds": 0.0, "first_fail_s": None, "fall_s": None,
+    "object_position_pass": None, "body_and_object_position_pass": None, "fell": None, "diverged": False,
+    "seconds": 0.0, "first_fail_s": None, "fall_s": None,
   }  # fmt: skip
   for name in DIAGNOSTICS:
     out |= {f"{name}/{s}": None for s in ("mean", "p95", "max", "final")}
@@ -156,7 +170,7 @@ def summarize(clips: list[dict]) -> dict[str, float]:
       out[f"{g}/unscored_clips"] = float(len(all_cs) - len(cs))
     if not cs:
       continue
-    for k in ("phc_pass", "object_pose_pass", "body_and_object_pose_pass", "fell"):
+    for k in PASS_KEYS:
       out[f"{g}/{k}_rate"] = float(np.mean([c[k] for c in cs]))
     failed = [c["first_fail_s"] for c in cs if c["first_fail_s"] is not None]
     if failed:
@@ -333,7 +347,8 @@ class HoiEvaluator:
         clips.append({**info, **unscored_clip()})
     out = {f"Eval/{k}": v for k, v in summarize(clips).items()}
     cols = ["clip", "type", "kind", "start_frame", "scored_frames", "seconds", "scored", "phc_pass",
-            "object_pose_pass", "body_and_object_pose_pass", "fell", "first_fail_s", "fall_s", "body_err_m/mean",
+            "object_pose_pass", "body_and_object_pose_pass", "object_position_pass",
+            "body_and_object_position_pass", "fell", "first_fail_s", "fall_s", "body_err_m/mean",
             "object_pos_err_m/mean", "object_ori_err_deg/mean", "left_hand_err_m/mean", "right_hand_err_m/mean",
             "joint_rmse_rad/mean", "action_saturation/mean"]
     out["Eval/clips_table"] = wandb.Table(columns=cols, data=[[c[k] for k in cols] for c in clips])

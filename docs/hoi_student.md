@@ -66,8 +66,9 @@ Project `supermimic_hoi_dagger`, laid out like ProtoMotions' multimodal DAgger r
   (torso height or tilt off the reference), `tracking` = `bad_object` (object off the reference
   relative to the torso), `failure_other` = any other failure term; `missing_hands` and
   `env_termination` have no counterpart in this env and stay 0;
-- `eval/<mode>/` (every 1000 iterations) and `eval/teacher/` (step 0): pass rates, fall rate, mean
-  first-failure time and mean body / object errors on the held-out clips;
+- `eval/<mode>/` (every 1000 iterations) and `eval/teacher/` (step 0): pass rates (with and
+  without the object orientation, see Evaluation), fall rate, mean first-failure time and mean
+  body / object errors on the held-out clips;
 - `system/`: `iteration_s`, `GPU_MiB`.
 
 Everything else (per-mode MSE, beta, lr, timings, `HOI/<object>` statistics) goes to the run
@@ -93,3 +94,10 @@ forced mode with clean inputs, every planner part visible, zero init noise. Dens
 comparable to the teacher (`run_teacher` plays it in the same harness: 80/84 in one run on
 `simref_eval_20261127_02`, repeat mean 77.4). The evaluation is nondeterministic; compare repeat means
 (`eval_student.py --repeats 8`).
+
+A clip passes (`body_and_object_pose_pass`) when the mean body position error stays at most 0.5 m in
+every frame (`phc_pass`) and the object is never more than 0.2 m or 45° off for longer than 0.3 s
+(`object_pose_pass`). `object_position_pass` / `body_and_object_position_pass` apply the same 0.2 m,
+0.3 s rule to the object position alone, ignoring its orientation. Report with every evaluation: the
+phc pass rate, both pass rates (pose and position only), and the mean body and object position
+errors.

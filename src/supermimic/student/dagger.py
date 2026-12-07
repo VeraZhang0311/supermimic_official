@@ -53,6 +53,8 @@ EVAL_DASHBOARD = {
   "success_rate": "body_and_object_pose_pass_rate",
   "body_pass_rate": "phc_pass_rate",
   "object_pass_rate": "object_pose_pass_rate",
+  "success_rate_object_position": "body_and_object_position_pass_rate",
+  "object_position_pass_rate": "object_position_pass_rate",
   "fell_rate": "fell_rate",
   "first_fail_s": "first_fail_s",
   "body_err_m": "body_err_m/mean",

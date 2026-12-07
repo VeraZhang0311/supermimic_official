@@ -106,8 +106,11 @@ def summary(row: dict, name: str) -> str:
   g = f"Eval/{name}/all"
   clips = row.get(f"{g}/clips", np.nan) - row.get(f"{g}/unscored_clips", 0.0)
   both = row.get(f"{g}/body_and_object_pose_pass_rate", np.nan)
+  both_pos = row.get(f"{g}/body_and_object_position_pass_rate", np.nan)
   return (
-    f"{name}: both {both * clips:.0f}/{clips:.0f} ({both:.2f}), body {row.get(f'{g}/phc_pass_rate', np.nan):.2f}, "
+    f"{name}: both {both * clips:.0f}/{clips:.0f} ({both:.2f}), both (object position only) "
+    f"{both_pos * clips:.0f}/{clips:.0f} ({both_pos:.2f}), body {row.get(f'{g}/phc_pass_rate', np.nan):.2f}, "
     f"object {row.get(f'{g}/object_pose_pass_rate', np.nan):.2f}, fell {row.get(f'{g}/fell_rate', np.nan):.2f}, "
+    f"body err {row.get(f'{g}/body_err_m/mean', np.nan):.3f} m, "
     f"object err {row.get(f'{g}/object_pos_err_m/mean', np.nan):.3f} m"
   )
