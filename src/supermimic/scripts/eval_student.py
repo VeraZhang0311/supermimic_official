@@ -8,7 +8,8 @@ scalars and per-clip verdicts / errors, as ``repeat_eval.py`` writes for the tea
 
 ``--gate-max-holds N`` gates the planner's keyframes on completion
 (``supermimic.student.condition.KeyframeGate``; N = 0 only measures) and adds the
-``gate`` settings and per-clip ``gate_*`` lists to each line.
+``gate`` settings and per-clip ``gate_*`` lists to each line. ``--monitor-samples N``
+adds the action rate, action spread and reward scalars (``StudentEvaluator.run_student``).
 """
 
 from __future__ import annotations
@@ -59,6 +60,8 @@ def main() -> None:
   ap.add_argument("--gate-rewind-s", type=float, default=1.0)
   ap.add_argument("--init-noise-scale", type=float, default=0.0, help="flow init noise x N(0, I); 0 = deterministic")
   ap.add_argument("--denoise-steps", type=int, help="Euler steps of the flow sampler (default: the checkpoint's)")
+  ap.add_argument("--monitor-samples", type=int, default=0,
+                  help="also the action rate, the spread of N noise-1 samples and the reward (0: off)")
   ap.add_argument("students", nargs="*")
   args = ap.parse_args()
 
@@ -94,7 +97,7 @@ def main() -> None:
     for mode in modes:
       for rep in range(args.repeats):
         t0 = time.time()
-        row = ev.run_student(student, mode, gate, args.init_noise_scale)
+        row = ev.run_student(student, mode, gate, args.init_noise_scale, args.monitor_samples)
         rec = {"ckpt": path, "mode": MODES[mode], "rep": rep, "init_noise_scale": args.init_noise_scale}
         rec["denoise_steps"] = student.cfg.num_denoise_steps
         rec |= _record(row, MODES[mode])

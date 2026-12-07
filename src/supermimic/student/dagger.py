@@ -141,24 +141,42 @@ def load_student(path: str | Path, device: str) -> M.FlowStudent:
   return student
 
 
+def make_env(cfg, device: str):
+  """The training env of a student run: ``(wrapped env, env cfg)``. ``cfg`` has the
+  ``DaggerCfg`` fields train_library, physics, push, action_contract, sampling, seed
+  and num_envs."""
+  from mjlab.tasks.registry import load_env_cfg
+
+  import supermimic.tasks  # noqa: F401
+  from supermimic.hoi.env_cfg import configure_hoi_env, configure_hoi_physics
+  from supermimic.scripts.train_utils import create_env
+
+  env_cfg = load_env_cfg("SuperMimic-HOI-G1", play=False)
+  configure_hoi_env(env_cfg, cfg.train_library)
+  configure_hoi_physics(env_cfg, cfg.physics, push=cfg.push, action_contract=cfg.action_contract)
+  env_cfg.commands["motion"].sampling_mode = "external" if cfg.sampling == "return" else cfg.sampling
+  env_cfg.seed = cfg.seed
+  return create_env(env_cfg, cfg.num_envs, device), env_cfg
+
+
+def make_return_sampler(cfg: ReturnSamplerCfg, env, env_cfg, num_envs: int, device: str) -> ReturnSampler:
+  """The teacher's reset sampler on the env rewards (low-return bins more often)."""
+  raw = env.unwrapped
+  cmd = raw.command_manager.get_term("motion")
+  max_step_reward = raw.step_dt * sum(t.weight for t in env_cfg.rewards.values() if t.weight > 0)
+  return ReturnSampler(
+    cfg, cmd.bin_count, cmd.motion.time_step_total, num_envs, max_step_reward, device=device,
+    frame_bins=cmd.lib.frame_bin,
+  )  # fmt: skip
+
+
 class DaggerRunner:
   def __init__(self, cfg: DaggerCfg, device: str = "cuda:0"):
-    from mjlab.tasks.registry import load_env_cfg
-
-    import supermimic.tasks  # noqa: F401
-    from supermimic.hoi.env_cfg import configure_hoi_env, configure_hoi_physics
-    from supermimic.scripts.train_utils import create_env
-
     if not cfg.train_library or not cfg.teacher.checkpoint:
       raise ValueError("train_library and teacher.checkpoint are required")
     self.cfg, self.device = cfg, device
     torch.manual_seed(cfg.seed)
-    env_cfg = load_env_cfg("SuperMimic-HOI-G1", play=False)
-    configure_hoi_env(env_cfg, cfg.train_library)
-    configure_hoi_physics(env_cfg, cfg.physics, push=cfg.push, action_contract=cfg.action_contract)
-    env_cfg.commands["motion"].sampling_mode = "external" if cfg.sampling == "return" else cfg.sampling
-    env_cfg.seed = cfg.seed
-    self.env = create_env(env_cfg, cfg.num_envs, device)
+    self.env, env_cfg = make_env(cfg, device)
     self.raw = self.env.unwrapped
     self.cmd = self.raw.command_manager.get_term("motion")
     self.env.reset()
@@ -176,12 +194,7 @@ class DaggerRunner:
     self.replay = DaggerReplay(cfg.replay_capacity, cfg.inputs.mode_probabilities, cfg.replay_device)
     self.sampler: ReturnSampler | None = None
     if cfg.sampling == "return":
-      max_step_reward = self.raw.step_dt * sum(t.weight for t in env_cfg.rewards.values() if t.weight > 0)
-      lib = self.cmd.lib
-      self.sampler = ReturnSampler(
-        cfg.return_sampler, self.cmd.bin_count, self.cmd.motion.time_step_total, cfg.num_envs,
-        max_step_reward, device=device, frame_bins=lib.frame_bin,
-      )  # fmt: skip
+      self.sampler = make_return_sampler(cfg.return_sampler, self.env, env_cfg, cfg.num_envs, device)
     self.evaluator = None
     if cfg.eval_library:
       from supermimic.student.evaluate import StudentEvaluator

@@ -11,6 +11,13 @@ teacher (``run_teacher``) to check the harness against its repeat evaluations.
 ``run_student(..., gate=KeyframeGate(...))`` gates the planner's keyframes on
 completion (``supermimic.student.condition.KeyframeGate``) and adds per clip
 ``gate_*`` fields and per group ``gate/*`` scalars (``summarize_gate``).
+
+``run_student(..., monitor_samples=K)`` adds three ``all`` scalars over the scored
+steps: ``action_rate_l2`` (squared change of the executed action between consecutive
+steps, summed over joints, as the env's ``action_rate_l2`` term), ``action_spread``
+(per-joint std of K actions sampled from N(0, I) init noise by the same sampler, mean
+over joints: how wide the policy is) and ``mean_reward`` (the env reward per step,
+without mjlab's dt scaling).
 """
 
 from __future__ import annotations
@@ -68,11 +75,18 @@ class StudentEvaluator(HoiEvaluator):
 
   @torch.inference_mode()
   def run_student(
-    self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None, noise_scale: float = 0.0
+    self,
+    student: FlowStudent,
+    mode: int,
+    gate: KeyframeGate | None = None,
+    noise_scale: float = 0.0,
+    monitor_samples: int = 0,
   ) -> dict:
     """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner), the planner's
     keyframes gated on completion when ``gate`` is given, each action sampled from
-    ``noise_scale`` x N(0, I) flow init noise (0: the deterministic recipe)."""
+    ``noise_scale`` x N(0, I) flow init noise (0: the deterministic recipe). With
+    ``monitor_samples`` K > 0, also the action rate, the spread of K noise-1 samples and
+    the reward (see the module doc)."""
     import wandb
 
     env, raw = self.env, self.env.unwrapped
@@ -98,11 +112,18 @@ class StudentEvaluator(HoiEvaluator):
       keyframes = self.max_steps // max(1, round(shortest / self.dt)) + 1
       steps += gate.max_holds * round(gate.rewind_s / self.dt) * keyframes
       stats = {k: torch.zeros(n, dtype=torch.long, device=raw.device) for k in GATE_STATS}
+    monitor = _Monitor(n, raw.step_dt if getattr(raw.reward_manager, "_scale_by_dt", True) else 1.0, raw.device)
     for _ in range(steps):
       if not bool(active.any()):
         break
-      action = student.act(inputs.observe(), noise_scale)
-      _, _, dones, _ = env.step(action)
+      td = inputs.observe()
+      if monitor_samples > 0:
+        action = monitor.act(student, td, noise_scale, monitor_samples, active)
+      else:
+        action = student.act(td, noise_scale)
+      _, rewards, dones, _ = env.step(action)
+      if monitor_samples > 0:
+        monitor.reward(rewards, active)
       finite = torch.isfinite(robot.data.root_link_pos_w).all(-1) & torch.isfinite(obj.data.root_link_pos_w).all(-1)
       if "nonfinite_state" in tm.active_terms:
         finite &= ~tm.get_term("nonfinite_state").bool()
@@ -115,21 +136,61 @@ class StudentEvaluator(HoiEvaluator):
           stats[k] = torch.where(ended, inputs.gate_state.stats[k], stats[k])
       active &= valid
     student.train(was_training)
+    extra_scalars = monitor.scalars() if monitor_samples > 0 else {}
     if gate is None:
-      return _rename(self._report(rec, diverged.cpu().numpy(), wandb), MODES[mode])
+      return _rename(self._report(rec, diverged.cpu().numpy(), wandb) | extra_scalars, MODES[mode])
     for k in GATE_STATS:  # worlds still playing when the step budget ran out
       stats[k] = torch.where(active, inputs.gate_state.stats[k], stats[k])
     scored = torch.stack(rec["valid"]).sum(0).cpu().numpy()
     extra = _gate_fields({k: v.cpu().numpy() for k, v in stats.items()}, scored, self.clip_frames - self.start_frame)
     row = self._report(rec, diverged.cpu().numpy(), wandb, extra)
     row |= {f"Eval/{k}": v for k, v in summarize_gate(self.last_clips).items()}
-    return _rename(row, MODES[mode])
+    return _rename(row | extra_scalars, MODES[mode])
 
   @staticmethod
   def _diagnostics() -> tuple[str, ...]:
     from supermimic.hoi.evaluate import DIAGNOSTICS
 
     return DIAGNOSTICS
+
+
+class _Monitor:
+  """``run_student``'s ``monitor_samples`` statistics, accumulated over the worlds
+  still playing (``active`` when the action is chosen)."""
+
+  def __init__(self, n: int, reward_scale: float, device):
+    self.reward_scale = reward_scale
+    self.prev = None
+    self.had_prev = torch.zeros(n, dtype=torch.bool, device=device)
+    self.sums = torch.zeros(3, dtype=torch.float64, device=device)  # rate, spread, reward
+    self.counts = torch.zeros(3, dtype=torch.float64, device=device)
+
+  def act(self, student: FlowStudent, td, noise_scale: float, samples: int, active: torch.Tensor) -> torch.Tensor:
+    feat = student.encode_cond(td)
+    n, d = feat.shape[0], student.cfg.action_dim
+    start = torch.zeros(n, d, device=feat.device)
+    if noise_scale > 0:
+      start = torch.randn(n, d, device=feat.device) * noise_scale
+    action = student.sample(feat, start)
+    noisy = student.sample(feat.repeat(samples, 1), torch.randn(samples * n, d, device=feat.device))
+    spread = noisy.view(samples, n, d).std(0).mean(-1)
+    self._add(1, spread, active)
+    if self.prev is not None:
+      self._add(0, (action - self.prev).square().sum(-1), active & self.had_prev)
+    self.prev, self.had_prev = action, active.clone()
+    return action
+
+  def reward(self, rewards: torch.Tensor, active: torch.Tensor) -> None:
+    self._add(2, rewards.float() / self.reward_scale, active)
+
+  def _add(self, i: int, values: torch.Tensor, mask: torch.Tensor) -> None:
+    keep = mask & torch.isfinite(values)
+    self.sums[i] += values[keep].double().sum()
+    self.counts[i] += keep.sum()
+
+  def scalars(self) -> dict[str, float]:
+    mean = (self.sums / self.counts.clamp(min=1)).tolist()
+    return {"Eval/all/action_rate_l2": mean[0], "Eval/all/action_spread": mean[1], "Eval/all/mean_reward": mean[2]}
 
 
 GATE_FIELDS = (

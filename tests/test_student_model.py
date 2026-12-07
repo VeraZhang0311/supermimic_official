@@ -161,3 +161,35 @@ def test_arm_d_has_no_shape_token():
   td = td.exclude(M.PAST_OBJECT, M.PAST_OBJECT_MASK, M.PAST_OBJECT_TIME)
   assert model.act(td).shape == (6, cfg.action_dim)
   assert not hasattr(model, "object_point_mlp")
+
+
+def test_sample_matches_act_and_takes_a_step_count():
+  cfg = small_cfg()
+  model = init_model(cfg).eval()
+  td = batch(cfg)
+  feat = model.encode_cond(td)
+  zero = torch.zeros(6, cfg.action_dim)
+  assert torch.allclose(model.sample(feat, zero), model.act(td), atol=1e-6)
+  fine = model.act(td, steps=50)
+  assert torch.allclose(model.sample(feat, zero, 50), fine, atol=1e-6)
+  assert not torch.allclose(fine, model.act(td), atol=1e-6)
+  # Differentiable: the CAPS term back-propagates through the sampler.
+  model.sample(model.encode_cond(td), zero).square().sum().backward()
+  assert model.head.out.weight.grad is not None and model.proprio_tokenizer[0].weight.grad is not None
+
+
+def test_sample_losses_are_the_x0_loss_of_each_pair():
+  cfg = small_cfg()
+  model = init_model(cfg).eval()
+  td = batch(cfg)
+  g = torch.Generator().manual_seed(3)
+  actions = torch.randn(6, cfg.action_dim, generator=g)
+  noise = torch.randn(6, 4, cfg.action_dim, generator=g)
+  t = model.flow_times((6, 4, 1), "cpu", g)
+  assert ((t > 0) & (t < 1)).all()
+  losses = model.sample_losses(model.encode_cond(td), actions, noise, t)
+  assert losses.shape == (6, 4)
+  for j in range(4):
+    a_t = (1.0 - t[:, j]) * noise[:, j] + t[:, j] * actions
+    expected = (model.x0_pred(td, a_t, t[:, j]) - actions).square().mean(-1)
+    torch.testing.assert_close(losses[:, j], expected, rtol=1e-5, atol=1e-6)

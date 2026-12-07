@@ -2,6 +2,7 @@
 
 Code: `src/supermimic/student/`, entry points `src/supermimic/scripts/train_student.py` and
 `eval_student.py`, jobs `tools/hoi/train_student.sbatch` and `smoke_student.sbatch`.
+RL fine-tuning of the distilled student (FPO++): `docs/hoi_student_fpo.md`.
 
 ## What is copied from ProtoMotions `hoi/keyframe_history`
 

@@ -360,8 +360,21 @@ class FlowStudent(nn.Module):
   def x0_pred(self, td: TensorDict, a_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     return self._head_x0(self.encode_cond(td), a_t, t)
 
+  def sample(self, feat: torch.Tensor, a: torch.Tensor, steps: int | None = None) -> torch.Tensor:
+    """The Euler sampler from the start ``a`` (already scaled; t = 0 is noise, 1 the
+    action) over ``steps`` (default ``num_denoise_steps``) equal steps, given the
+    condition feature ``feat``. Differentiable (``forward`` wraps it in no_grad)."""
+    b = feat.shape[0]
+    n = max(int(steps or self.cfg.num_denoise_steps), 1)
+    dt = 1.0 / n
+    for step in range(n):
+      t = torch.full((b, 1), step * dt, device=feat.device)
+      x0 = self._head_x0(feat, a, t)
+      a = a + (x0 - a) / max(1.0 - step * dt, dt) * dt
+    return a
+
   @torch.no_grad()
-  def forward(self, td: TensorDict) -> torch.Tensor:
+  def forward(self, td: TensorDict, steps: int | None = None) -> torch.Tensor:
     """Sample an action: the Euler sampler from ``td[INIT_NOISE]`` (else N(0, I))
     times ``init_noise_scale``; the HOI recipe passes zeros."""
     feat = self.encode_cond(td)
@@ -370,25 +383,36 @@ class FlowStudent(nn.Module):
       a = td[INIT_NOISE].float().clone()
     else:
       a = torch.randn(b, self.cfg.action_dim, device=feat.device)
-    a = a * self.cfg.init_noise_scale
-    n = max(int(self.cfg.num_denoise_steps), 1)
-    dt = 1.0 / n
-    for step in range(n):
-      t = torch.full((b, 1), step * dt, device=feat.device)
-      x0 = self._head_x0(feat, a, t)
-      a = a + (x0 - a) / max(1.0 - step * dt, dt) * dt
-    return a
+    return self.sample(feat, a * self.cfg.init_noise_scale, steps)
 
-  def act(self, td: TensorDict, noise_scale: float = 0.0) -> torch.Tensor:
+  def act(self, td: TensorDict, noise_scale: float = 0.0, steps: int | None = None) -> torch.Tensor:
     """The sampler from ``noise_scale`` x N(0, I): zero noise (deterministic) by default;
-    1 is the noise the flow-matching loss trains from."""
+    1 is the noise the flow-matching loss trains from. ``steps`` overrides ``num_denoise_steps``."""
     td = td.clone(False)
     shape = (td.batch_size[0], self.cfg.action_dim)
     dev = td[PROPRIO].device
     td[INIT_NOISE] = torch.zeros(shape, device=dev)
     if noise_scale > 0:  # forward() multiplies by init_noise_scale
       td[INIT_NOISE] = torch.randn(shape, device=dev) * (noise_scale / self.cfg.init_noise_scale)
-    return self(td)
+    return self(td, steps)
+
+  def flow_times(self, shape: tuple[int, ...], device, generator: torch.Generator | None = None) -> torch.Tensor:
+    """Flow times of the training loss: logit-normal (``time_logit_mean``, ``time_logit_std``)."""
+    cfg = self.cfg
+    return torch.sigmoid(cfg.time_logit_mean + cfg.time_logit_std * torch.randn(shape, device=device, generator=generator))
+
+  def sample_losses(
+    self, feat: torch.Tensor, actions: torch.Tensor, noise: torch.Tensor, t: torch.Tensor
+  ) -> torch.Tensor:
+    """Per-sample flow-matching x0 losses of ``actions`` (B, D) at the B x N pairs of
+    ``noise`` (B, N, D) and times ``t`` (B, N, 1): the squared x0 error, mean over the
+    action dims, (B, N). No condition dropout: FPO's likelihood surrogate."""
+    b, n, d = noise.shape
+    a_t = (1.0 - t) * noise + t * actions[:, None]
+    x0 = self._head_x0(
+      feat[:, None].expand(b, n, feat.shape[-1]).reshape(b * n, -1), a_t.reshape(b * n, d), t.reshape(b * n, 1)
+    )
+    return (x0.view(b, n, d) - actions[:, None]).square().mean(-1)
 
   def loss(
     self, td: TensorDict, target: torch.Tensor, generator: torch.Generator | None = None
@@ -405,7 +429,7 @@ class FlowStudent(nn.Module):
           td[key] = mask * keep
     b = target.shape[0]
     noise = torch.randn(target.shape, device=target.device, generator=generator)
-    t = torch.sigmoid(cfg.time_logit_mean + cfg.time_logit_std * torch.randn(b, 1, device=target.device, generator=generator))
+    t = self.flow_times((b, 1), target.device, generator)
     a_t = (1.0 - t) * noise + t * target
     x0 = self.x0_pred(td, a_t, t)
     loss = (x0 - target).square().mean()

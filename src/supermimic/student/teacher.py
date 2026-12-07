@@ -6,6 +6,7 @@ the representation, the sim context (mean / scale from the checkpoint's
 strictly from ``actor_ema.pt``. Its inputs are those of the runner's
 ``_build_sim_obs_td`` in ``rep_state`` mode: the noise-free rep state, the
 869-d HOI goal window from ``cmd.time_steps`` and the object-identity context.
+``act_and_critic_obs`` also gives the input of the run's critic (FPO++ fine-tuning of the student).
 """
 
 from __future__ import annotations
@@ -82,6 +83,13 @@ class Teacher:
   def act(self, obs: TensorDict) -> torch.Tensor:
     """The teacher's action for every world, from the env's observation ``obs``
     (no_grad, not inference_mode: the labels become training targets)."""
+    return self.act_and_critic_obs(obs, critic=False)[0]
+
+  @torch.no_grad()
+  def act_and_critic_obs(self, obs: TensorDict, critic: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``act`` and, with ``critic``, the input of the teacher run's critic (``critic.pt``)
+    as its PPO runner builds it: the rep state, the world-model goal at ``cmd.time_steps``
+    and the sim context (one representation pass for both)."""
     raw = self.env.unwrapped
     cmd = raw.command_manager.get_term("motion")
     full = obs["full_state"]
@@ -91,4 +99,8 @@ class Teacher:
     goal = self.task.extract_training_goal(cmd.motion, cmd.time_steps, aux)
     cols = self.context_columns
     td = build_actor_obs_td({"motion": goal}, sensor.unsqueeze(1), context=None if cols is None else sim_ctx[:, cols])
-    return self.actor(td)
+    critic_obs = None
+    if critic:
+      wm_goal, _ = self.rep.compute_wm_goal(cmd.motion, cmd.time_steps, aux)
+      critic_obs = torch.cat([rep_state, wm_goal, sim_ctx], dim=-1)
+    return self.actor(td), critic_obs
