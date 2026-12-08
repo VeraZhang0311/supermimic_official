@@ -9,8 +9,9 @@ ASPO trust region, loss clamps). One iteration:
      ``fpo.train_denoise_steps`` Euler steps (50) from ``fpo.train_noise_scale`` x N(0, I)
      init noise (1); evaluation keeps the deterministic recipe (6 steps, zero noise).
      Each executed action gets ``fpo.samples_per_action`` (time, noise) pairs, the
-     times logit-normal as in the DAgger loss, and their flow-matching losses under the
-     collecting policy. The teacher labels every state (``action_teacher_MSE`` of the
+     times logit-normal as in the DAgger loss (``fpo.ratio_times``), and their
+     flow-matching losses under the collecting policy (x0, or velocity with
+     ``fpo.ratio_loss``). The teacher labels every state (``action_teacher_MSE`` of the
      zero-noise action; a training target only with ``fpo.teacher_weight``).
   2. Advantages by GAE with the critic: the teacher run's ``critic.pt`` (input: rep
      state, world-model goal, sim context) with three zero-initialized input columns
@@ -24,7 +25,10 @@ The student's input normalizers stay frozen. Every ``eval_interval`` iterations 
 at the start) the protected evaluation runs in all three modes with the monitors of
 ``run_student(monitor_samples=...)``: the zero-noise action rate, the noise-1 action
 spread and the per-step reward, whose gap to the training reward (noisy actions,
-training clips) is logged per mode.
+training clips) is logged per mode. With ``fpo.probe_rows`` every actor update also
+re-samples a probe of the rollout's rows with the same noise before and after it: how far
+the deployed and the collecting actions moved (``shift_a0``, ``shift_sample``), next to
+what the ratio sees (``dloss_*`` by flow time).
 """
 
 from __future__ import annotations
@@ -45,6 +49,9 @@ from supermimic.learners.fpo import (
   fpo_surrogate,
   load_teacher_critic,
   normalize_advantages,
+  pair_loss,
+  probe_shift,
+  uniform_flow_times,
 )
 from supermimic.learners.ppo import gae
 from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
@@ -62,6 +69,7 @@ from supermimic.student.dagger import (
   STUDENT,
   TRAINER_STATE,
   _save_atomic,
+  load_init_student,
   make_env,
   make_return_sampler,
 )
@@ -71,8 +79,7 @@ from supermimic.student.teacher import Teacher, TeacherCfg
 
 FPO_MODE_PROBABILITIES = (0.3, 0.2, 0.5)  # dense / vr3pt / planner, the user's mix (2026-12-07)
 ACTION, OLD_LOSS, CFM_NOISE, CFM_T, CRITIC_OBS, VALID = "action", "old_loss", "cfm_noise", "cfm_t", "critic_obs", "valid"
-INPUT_KEYS = ("keyframe_rule", "keyframe_history", "keyframe_feet")
-"""Input settings that must match the starting student's."""
+PROBE_PAIRS = 8  # uniform-time pairs per probe row for the dloss_* monitors
 
 # W&B dashboard (project fpo_plus). W&B makes one chart per key and a section per key prefix
 # (before the first "/"), in the order the keys first appear: the evaluation sections come
@@ -102,6 +109,8 @@ TRAIN_PANELS = (  # (chart, window-mean key)
   ("fpo/grad_norm", "grad_norm"),
   ("fpo/value_loss", "value_loss"),
   ("fpo/explained_variance", "explained_variance"),
+  ("fpo/shift_a0", "shift_a0"),  # how far the deployed action moved in the iteration
+  ("fpo/shift_sample", "shift_sample"),
   ("fpo/caps_loss", "caps_loss"),  # only with the CAPS switch
   ("fpo/teacher_loss", "teacher_loss"),  # only with the teacher switch
 )
@@ -150,7 +159,8 @@ def wandb_config(cfg: FpoRunnerCfg) -> dict:
     "num_envs": cfg.num_envs, "num_steps": f.num_steps, "train_sampler": f"{f.train_denoise_steps} steps, noise {f.train_noise_scale:g}",
     "pairs_per_action": f.samples_per_action, "trust_region": f.trust_region, "clip": f.clip,
     "actor_lr": f.actor_lr, "critic_lr": f.critic_lr, "epochs_x_minibatches": f"{f.epochs}x{f.num_minibatches}",
-    "critic_warmup": f.critic_warmup, "caps_weight": f.caps_weight, "teacher_weight": f.teacher_weight,
+    "ratio_loss": f"{f.ratio_loss}, {f.ratio_times} t", "critic_warmup": f.critic_warmup,
+    "caps_weight": f.caps_weight, "teacher_weight": f.teacher_weight,
     "action_perturb_std": f.action_perturb_std,
   }  # fmt: skip
 
@@ -204,14 +214,8 @@ class FpoRunner:
     self.env.reset()
 
     self.teacher = Teacher(self.env, cfg.teacher, device)
-    payload = torch.load(cfg.init_student, map_location=device, weights_only=False)
-    self.model_cfg = M.StudentModelCfg(**payload["model_cfg"])
-    saved_inputs = payload.get("inputs_cfg", {})
-    for key in INPUT_KEYS:
-      if key in saved_inputs and saved_inputs[key] != getattr(cfg.inputs, key):
-        raise ValueError(f"inputs.{key} = {getattr(cfg.inputs, key)!r}, the student was trained with {saved_inputs[key]!r}")
-    self.student = M.FlowStudent(self.model_cfg).to(device)
-    self.student.load_state_dict(payload["model"])
+    self.student, payload = load_init_student(cfg.init_student, cfg.inputs, device)
+    self.model_cfg = self.student.cfg
     self.shape_points = library_shape_points(cfg.train_library, self.model_cfg.object_points).to(device)
     self.inputs = StudentInputs(self.raw, cfg.inputs, self.model_cfg, self.shape_points, seed=cfg.seed)
     self.candidates = self.inputs.candidates
@@ -236,6 +240,7 @@ class FpoRunner:
         physics=cfg.physics, action_contract=cfg.action_contract, device=device,
       )  # fmt: skip
     self.gen = torch.Generator(device=device).manual_seed(cfg.seed + 1)
+    self.probe_gen = torch.Generator(device=device).manual_seed(cfg.seed + 2)  # keeps gen's stream
     self.iteration, self.actor_updates = 0, 0
     self.outcomes = EpisodeOutcomes(MODES, self.raw.step_dt, cfg.outcome_window, device)
     self.reward_scale = self.raw.step_dt if getattr(self.raw.reward_manager, "_scale_by_dt", True) else 1.0
@@ -260,6 +265,15 @@ class FpoRunner:
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=enabled):
       feat = self.student.encode_cond(td)
     return feat.float()
+
+  def _pair_times(self, shape: tuple[int, ...]) -> torch.Tensor:
+    if self.cfg.fpo.ratio_times == "uniform":
+      return uniform_flow_times(shape, self.device, self.gen)
+    return self.student.flow_times(shape, self.device, self.gen)
+
+  def _pair_losses(self, feat: torch.Tensor, action: torch.Tensor, noise: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """The ratio's per-pair losses (B, N) of ``action`` (``fpo.ratio_loss``)."""
+    return pair_loss(self.student.sample_losses(feat, action, noise, t), t, self.cfg.fpo.ratio_loss)
 
   def _expand(self, part: TensorDict) -> TensorDict:
     shape = self.shape_points if self.model_cfg.use_shape else None
@@ -298,8 +312,8 @@ class FpoRunner:
       nonfinite += int((~valid).sum())
       action = torch.where(valid[:, None], action, label)
       noise = torch.randn(n, k, d, generator=self.gen, device=dev)
-      t = self.student.flow_times((n, k, 1), dev, self.gen)
-      old_loss = self.student.sample_losses(feat, action, noise, t)
+      t = self._pair_times((n, k, 1))
+      old_loss = self._pair_losses(feat, action, noise, t)
 
       acc["teacher_err"].index_add_(0, mode, (a0 - label).square().mean(-1).double())
       acc["noise_dev"].index_add_(0, mode, (action - a0).square().mean(-1).double())
@@ -370,8 +384,14 @@ class FpoRunner:
     f = self.cfg.fpo
     total = len(rollout)
     adv = normalize_advantages(rollout["advantages"], f.advantage_clamp)
+    if f.shuffle_advantages:  # diagnostic: no signal
+      adv = adv[torch.randperm(len(adv), generator=self.gen, device=adv.device)]
+    if f.negate_advantages:  # diagnostic: the signal downhill
+      adv = -adv
     returns = rollout["returns"]
     train_actor = self.iteration >= f.critic_warmup
+    probe = self._probe_draw(len(rollout)) if train_actor and f.probe_rows > 0 else None
+    before = None if probe is None else self._probe_state(rollout, probe)
     size = total // f.num_minibatches
     k = f.samples_per_action
     sums: dict[str, float] = {}
@@ -400,7 +420,7 @@ class FpoRunner:
         for chunk in idx.split(f.chunk_size):
           part = rollout[chunk]
           td = self._expand(part)
-          new_loss = self.student.sample_losses(self._features(td), part[ACTION], part[CFM_NOISE], part[CFM_T])
+          new_loss = self._pair_losses(self._features(td), part[ACTION], part[CFM_NOISE], part[CFM_T])
           per_pair, stats = fpo_surrogate(part[OLD_LOSS], new_loss, adv[chunk], f)
           weight = part[VALID].float()[:, None]
           surrogate = (per_pair * weight).sum() / (len(idx) * k)
@@ -434,12 +454,39 @@ class FpoRunner:
       residual = returns - self.critic(rollout[CRITIC_OBS]).squeeze(-1)
       explained = 1.0 - residual.var() / (returns.var() + 1e-8)
     out = {key: v / max(w, 1e-12) for key, (v, w) in sums.items()}
+    if probe is not None:
+      out |= probe_shift(before, self._probe_state(rollout, probe), probe["t"])
     out |= {
       "explained_variance": float(explained),
       "advantage_std": float(rollout["advantages"].std()),
       "actor_frozen": float(not train_actor),
     }
     return out
+
+  def _probe_draw(self, total: int) -> dict[str, torch.Tensor]:
+    """``fpo.probe_rows`` random rollout rows with their sampler start noise and uniform-time
+    pairs (``probe_gen``, so the training stream is untouched)."""
+    f, g, dev, d = self.cfg.fpo, self.probe_gen, self.device, self.model_cfg.action_dim
+    rows = torch.randperm(total, generator=g, device=dev)[: f.probe_rows]
+    p = len(rows)
+    return {
+      "rows": rows,
+      "start": torch.randn(p, d, generator=g, device=dev) * f.train_noise_scale,
+      "noise": torch.randn(p, PROBE_PAIRS, d, generator=g, device=dev),
+      "t": uniform_flow_times((p, PROBE_PAIRS, 1), dev, g),
+    }
+
+  @torch.no_grad()
+  def _probe_state(self, rollout: TensorDict, probe: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The probe rows' deployed (zero-noise) and collecting-sampler actions and the x0 losses
+    of their stored actions at the probe's pairs, under the current student."""
+    part = rollout[probe["rows"]]
+    feat = self._features(self._expand(part))
+    return {
+      "a0": self.student.sample(feat, torch.zeros_like(probe["start"])),
+      "sample": self.student.sample(feat, probe["start"], self.cfg.fpo.train_denoise_steps),
+      "x0_loss": self.student.sample_losses(feat, part[ACTION], probe["noise"], probe["t"]),
+    }
 
   def _caps_backward(self, rollout: TensorDict) -> float:
     """Back-propagate the CAPS term on ``caps_pairs`` random step pairs of one episode;
@@ -606,7 +653,8 @@ class FpoRunner:
           f"value_loss {mean['value_loss']:.4f} ev {mean['explained_variance']:.2f} "
           f"surrogate {mean.get('surrogate', float('nan')):.4f} clip {mean.get('clip_fraction', float('nan')):.3f} "
           f"ratio_dev {mean.get('ratio_dev', float('nan')):.4f} (first {mean.get('ratio_dev_first', float('nan')):.5f}) "
-          f"cfm {mean.get('cfm_loss', float('nan')):.4f} act_mse {mean['action_teacher_MSE']:.3f} "
+          f"cfm {mean.get('cfm_loss', float('nan')):.4f} shift a0/sample {mean.get('shift_a0', float('nan')):.2e}/"
+          f"{mean.get('shift_sample', float('nan')):.2e} act_mse {mean['action_teacher_MSE']:.3f} "
           f"rate {mean['action_rate_l2']:.4f} success d/v/p {success} "
           f"collect {mean['time/collect_s']:.1f} s update {mean['time/update_s']:.1f} s {samples_per_s:.0f} samples/s",
           flush=True,

@@ -52,6 +52,34 @@ Frames: the library is 50 Hz, one frame per control step. At a decision `cmd.tim
 the next state is scored against, so the current state is frame `time_steps - 1` and a slot `s` frames
 ahead reads frame `time_steps - 1 + s` (clamped to the clip's last frame, its time staying `s · dt`).
 
+## Continuing a saved student
+
+`--init_student <student.pt>` starts a new run from a finished student: its weights and model config,
+its normalizers frozen as they are, a fresh optimizer and replay. The run must use the inputs
+(`keyframe_rule`, `keyframe_history`, `keyframe_feet`) the student was trained with. With
+`--beta_iterations 0` the teacher never executes. `--collect_noise_scale S` / `--collect_steps N`
+collect with flow init noise S × N(0, I) and N Euler steps instead of the zero-noise deployed sampler.
+
+Low-LR continuation of iter_027000 (2026-12-08, batch, W&B `student-v3e-27k-lr1e-5*`): lr 1e-5 with
+100 warm-up updates, β 0, 2000 iterations, zero-noise (J) or noise-1, 50-step (K) collection. The repeat
+evaluations below are joint pass / position only (of 84), planner 8 runs, the others 4:
+
+| checkpoint | dense | vr3pt | planner | planner object error |
+|---|---|---|---|---|
+| 27k | 41.8 / 46.5 | 61.8 / 66.5 | 47.8 / 51.1 | 0.141 m |
+| J 750 | 49.8 / 53.5 | 61.2 / 67.0 | 47.2 / 50.5 | 0.157 m |
+| J 2000 | 46.5 / 49.8 | 61.0 / 65.2 | 46.0 / 48.9 | 0.160 m |
+| K 2000 | 45.8 / 49.8 | 59.5 / 64.8 | 46.5 / 48.0 | 0.156 m |
+
+- Dense gains 4–8 clips, and the in-training evaluations show it by iteration 500–750.
+- vr3pt is unchanged.
+- Planner loses 0.5–1.8 clips, and its object error rises in all three checkpoints.
+- Noisy collection gains nothing.
+
+Planner decides, so 27k stays the student. It was chosen from the scratch run mostly for its planner
+(49.5 against 40–43 at the neighbouring checkpoints), and further training regresses towards the run's
+average there.
+
 ## W&B dashboard
 
 Project `supermimic_hoi_dagger`, laid out like ProtoMotions' multimodal DAgger runs

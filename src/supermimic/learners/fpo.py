@@ -36,6 +36,12 @@ class FpoCfg:
   """Flow init noise of the collecting sampler (evaluation: 0)."""
   samples_per_action: int = 16
   """(time, noise) pairs per action, drawn and scored at collection."""
+  ratio_loss: Literal["x0", "velocity"] = "x0"
+  """The per-pair flow loss of the ratio: the x0 error (the student's training loss) or the
+  velocity error, the x0 error / (1 - t) (the reference's loss, which weights the pairs near
+  the action far more)."""
+  ratio_times: Literal["logit_normal", "uniform"] = "logit_normal"
+  """Flow times of the pairs: the student's logit-normal, or uniform on [0.005, 0.995] (the reference's)."""
   trust_region: Literal["aspo", "ppo", "spo"] = "aspo"
   clip: float = 0.01
   loss_clamp: float = 3.0
@@ -70,6 +76,16 @@ class FpoCfg:
   teacher_weight: float = 0.0
   """Switch (0 = off): ``teacher_weight`` x the DAgger flow-matching loss on the teacher's
   labels of the collected states."""
+  shuffle_advantages: bool = False
+  """Diagnostic: permute the advantages over the rollout, so the update has no signal left;
+  tells signal-driven from noise-driven policy change."""
+  negate_advantages: bool = False
+  """Diagnostic: flip the advantages' sign, so the update follows the signal downhill; if the
+  signal is real, this degrades the policy much faster than ``shuffle_advantages``."""
+  probe_rows: int = 1024
+  """Monitor (0 = off): rollout rows re-sampled before and after each actor update, with the
+  same noise, for how far the actions moved (``shift_*``) and how much the per-pair losses
+  changed by flow time (``dloss_*``)."""
 
 
 def clamp_ste(x: torch.Tensor, max: float) -> torch.Tensor:  # noqa: A002
@@ -115,6 +131,49 @@ def normalize_advantages(advantages: torch.Tensor, clamp: float) -> torch.Tensor
   """Zero mean, unit std over the whole rollout, then clamped to ``[-clamp, clamp]``."""
   out = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
   return out.clamp(-clamp, clamp)
+
+
+T_MIN, T_MAX = 0.005, 0.995
+
+
+def uniform_flow_times(shape: tuple[int, ...], device, generator: torch.Generator | None = None) -> torch.Tensor:
+  """Flow times uniform on ``[T_MIN, T_MAX]`` (the reference's pairs; t = 1 is the action)."""
+  return T_MIN + (T_MAX - T_MIN) * torch.rand(shape, device=device, generator=generator)
+
+
+def pair_loss(x0_loss: torch.Tensor, t: torch.Tensor, kind: str) -> torch.Tensor:
+  """The ratio's per-pair loss (B, N) from the per-pair x0 loss and its times (B, N, 1):
+  ``x0`` as is, ``velocity`` divided by (1 - t)^2 (the velocity error of an x0 model is its
+  x0 error / (1 - t))."""
+  if kind == "x0":
+    return x0_loss
+  if kind == "velocity":
+    return x0_loss / (1.0 - t.squeeze(-1)).clamp(min=1.0 - T_MAX).square()
+  raise ValueError(f"unknown ratio loss {kind!r}")
+
+
+PROBE_T_BINS = ((0.0, 0.5, "noisy"), (0.5, 0.9, "mid"), (0.9, 1.0, "clean"))
+
+
+def probe_shift(before: dict[str, torch.Tensor], after: dict[str, torch.Tensor], t: torch.Tensor) -> dict[str, float]:
+  """How far an update moved the policy on a probe of rollout rows (same rows, same noise):
+  ``shift_a0`` / ``shift_sample``, the mean squared change per action dim of the deployed
+  (zero-noise) and the collecting sampler's actions; ``dloss_<x0|vel>_<bin>``, the mean
+  |change| of the per-pair losses (= |log ratio|) of the stored actions at uniform flow
+  times ``t`` (P, K, 1), by bin (noisy t < 0.5, mid, clean t >= 0.9)."""
+  out = {
+    "shift_a0": float((after["a0"] - before["a0"]).square().mean()),
+    "shift_sample": float((after["sample"] - before["sample"]).square().mean()),
+  }
+  dl = (after["x0_loss"] - before["x0_loss"]).abs()
+  dv = (pair_loss(after["x0_loss"], t, "velocity") - pair_loss(before["x0_loss"], t, "velocity")).abs()
+  tt = t.squeeze(-1)
+  for lo, hi, name in PROBE_T_BINS:
+    mask = (tt >= lo) & (tt < hi)
+    if bool(mask.any()):
+      out[f"dloss_x0_{name}"] = float(dl[mask].mean())
+      out[f"dloss_vel_{name}"] = float(dv[mask].mean())
+  return out
 
 
 def mlp_dims(state: dict[str, torch.Tensor]) -> tuple[int, tuple[int, ...], int]:

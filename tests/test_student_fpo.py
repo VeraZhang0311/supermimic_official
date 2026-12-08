@@ -10,11 +10,16 @@ import torch
 from torch import nn
 
 from supermimic.learners.fpo import (
+  T_MAX,
+  T_MIN,
   FpoCfg,
   clamp_ste,
   fpo_surrogate,
   mlp_dims,
   normalize_advantages,
+  pair_loss,
+  probe_shift,
+  uniform_flow_times,
   widen_first_layer,
 )
 
@@ -91,6 +96,29 @@ def test_normalize_advantages():
   assert out.abs().max() <= 5.0 and abs(float(out[:-1].mean())) < 0.2
 
 
+def test_pair_loss_and_uniform_times():
+  t = uniform_flow_times((4000, 2, 1), "cpu", torch.Generator().manual_seed(0))
+  assert float(t.min()) >= T_MIN and float(t.max()) <= T_MAX and abs(float(t.mean()) - 0.5) < 0.02
+  x0 = torch.rand(4000, 2)
+  assert torch.equal(pair_loss(x0, t, "x0"), x0)
+  # an x0 model's velocity error is its x0 error / (1 - t): the squared loss / (1 - t)^2
+  assert torch.allclose(pair_loss(x0, t, "velocity"), x0 / (1.0 - t[..., 0]).square())
+  with pytest.raises(ValueError):
+    pair_loss(x0, t, "score")
+
+
+def test_probe_shift_bins_the_loss_change_by_flow_time():
+  t = torch.tensor([[0.1, 0.6], [0.95, 0.3]])[..., None]
+  before = {"a0": torch.zeros(2, 3), "sample": torch.zeros(2, 3), "x0_loss": torch.zeros(2, 2)}
+  after = {"a0": torch.full((2, 3), 0.1), "sample": torch.full((2, 3), 0.2),
+           "x0_loss": torch.tensor([[0.01, -0.02], [0.004, 0.03]])}  # fmt: skip
+  out = probe_shift(before, after, t)
+  assert out["shift_a0"] == pytest.approx(0.01) and out["shift_sample"] == pytest.approx(0.04)
+  assert out["dloss_x0_noisy"] == pytest.approx(0.02)  # t 0.1 and 0.3
+  assert out["dloss_x0_mid"] == pytest.approx(0.02) and out["dloss_x0_clean"] == pytest.approx(0.004)
+  assert out["dloss_vel_clean"] == pytest.approx(0.004 / 0.05**2)
+
+
 def _mlp(widths):
   layers, prev = [], widths[0]
   for h in widths[1:-1]:
@@ -137,6 +165,7 @@ def _runner(cfg: FpoCfg, n: int = 8, steps: int = 3):
   runner.actor_optimizer = torch.optim.AdamW(student.parameters(), lr=1e-3)
   runner.critic_optimizer = torch.optim.AdamW(runner.critic.parameters(), lr=1e-3)
   runner.gen = torch.Generator().manual_seed(0)
+  runner.probe_gen = torch.Generator().manual_seed(2)
   runner.iteration, runner.actor_updates = 0, 0
   rows = []
   g = torch.Generator().manual_seed(1)
@@ -149,8 +178,9 @@ def _runner(cfg: FpoCfg, n: int = 8, steps: int = 3):
       feat = runner._features(td)
       action = student.sample(feat, torch.randn(n, mcfg.action_dim, generator=g), 10)
       noise = torch.randn(n, cfg.samples_per_action, mcfg.action_dim, generator=g)
-      t = student.flow_times((n, cfg.samples_per_action, 1), "cpu", g)
-      old = student.sample_losses(feat, action, noise, t)
+      shape = (n, cfg.samples_per_action, 1)
+      t = uniform_flow_times(shape, "cpu", g) if cfg.ratio_times == "uniform" else student.flow_times(shape, "cpu", g)
+      old = pair_loss(student.sample_losses(feat, action, noise, t), t, cfg.ratio_loss)
     row = compact(td, runner.candidates, variant)
     row[M.EXPERT_ACTION] = torch.randn(n, mcfg.action_dim, generator=g)
     row[F.ACTION], row[F.OLD_LOSS], row[F.CFM_NOISE], row[F.CFM_T] = action, old, noise, t
@@ -176,7 +206,7 @@ def test_critic_warmup_keeps_the_actor():
   runner, rollout = _runner(FpoCfg(critic_warmup=1, epochs=2, num_minibatches=2, chunk_size=5))
   actor, critic = _params(runner.student), _params(runner.critic)
   logs = runner.update(rollout)
-  assert logs["actor_frozen"] == 1.0 and "surrogate" not in logs
+  assert logs["actor_frozen"] == 1.0 and "surrogate" not in logs and "shift_a0" not in logs
   assert all(torch.equal(a, b) for a, b in zip(actor, _params(runner.student), strict=True))
   assert not all(torch.equal(a, b) for a, b in zip(critic, _params(runner.critic), strict=True))
 
@@ -191,6 +221,30 @@ def test_actor_update_starts_at_ratio_one_and_moves_the_student():
   assert logs["actor_frozen"] == 0.0 and runner.actor_updates == 4
   assert all(k in logs for k in ("surrogate", "clip_fraction", "approx_kl", "grad_norm", "value_loss"))
   assert not all(torch.equal(a, b) for a, b in zip(actor, _params(runner.student), strict=True))
+
+
+def test_velocity_ratio_shuffled_advantages_and_probe():
+  cfg = FpoCfg(critic_warmup=0, epochs=2, num_minibatches=2, chunk_size=5, ratio_loss="velocity",
+               ratio_times="uniform", shuffle_advantages=True, probe_rows=6)  # fmt: skip
+  runner, rollout = _runner(cfg)
+  logs = runner.update(rollout)
+  assert logs["ratio_dev_first"] < 1e-5  # the stored losses are the velocity ones too
+  assert logs["shift_a0"] > 0 and logs["shift_sample"] > 0
+  assert any(k.startswith("dloss_x0_") for k in logs) and any(k.startswith("dloss_vel_") for k in logs)
+  runner, rollout = _runner(replace(cfg, probe_rows=0))
+  assert "shift_a0" not in runner.update(rollout)
+
+
+def test_negated_advantages_flip_the_first_step():
+  cfg = FpoCfg(critic_warmup=0, epochs=1, num_minibatches=1, chunk_size=24, probe_rows=0)
+  grads = []
+  for negate in (False, True):
+    runner, rollout = _runner(replace(cfg, negate_advantages=negate))
+    runner.update(rollout)  # one actor step; its (clipped) gradient stays in .grad
+    grads.append(torch.cat([p.grad.flatten() for p in runner.student.parameters() if p.grad is not None]))
+  # At ratio 1 the ASPO gradient is odd in the advantage: the two gradients are opposite.
+  assert float(grads[0].norm()) > 0
+  assert float(torch.nn.functional.cosine_similarity(grads[0], grads[1], dim=0)) < -0.999
 
 
 def test_caps_and_teacher_switches():
@@ -222,12 +276,14 @@ def test_dashboard_sections_and_counts():
   assert dash["eval_pass/phc_vr3pt"] == pytest.approx(0.9) and dash["eval_smooth/reward_gap_dense"] == 0.3
   assert list(dash)[:3] == ["eval_pass/joint_dense", "eval_pass/joint_vr3pt", "eval_pass/joint_planner"]
   mean = {"mean_HOI_reward": 7.0, "action_teacher_MSE": 0.1, "action_rate_l2": 1.6, "noise_dev": 0.2,
-          "iteration_s": 50.0, "value_loss": 1.0, "explained_variance": 0.9, "cfm_loss": 0.08}  # fmt: skip
+          "iteration_s": 50.0, "value_loss": 1.0, "explained_variance": 0.9, "cfm_loss": 0.08,
+          "shift_a0": 1e-4, "dloss_x0_mid": 0.002}  # fmt: skip
   outcomes = {"mode/dense/success_rate": 0.9, "fail_dense/fall": 0.01, "fail_dense/tracking": 0.09,
               "fail_dense/bounds": 0.0, "mode/dense/episodes": 100}  # fmt: skip
   train = F.fpo_train_dashboard(mean, outcomes)
   assert set(k.split("/")[0] for k in train) == {"train", "fpo", "episodes"}
   assert "fpo/surrogate" not in train and "fpo/value_loss" in train  # the actor's charts start after the warm-up
+  assert train["fpo/shift_a0"] == 1e-4 and not any("dloss" in k for k in train)  # dloss_*: progress.jsonl only
   assert set(k for k in train if k.startswith("episodes/")) == {
     "episodes/success_dense", "episodes/fall_dense", "episodes/object_lost_dense"
   }

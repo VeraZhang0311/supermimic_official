@@ -4,9 +4,10 @@ One iteration:
 
   1. ``steps_per_iteration`` env steps of every world. At each pre-action state the
      teacher labels the action (``Teacher.act``) and the world executes the
-     student's action from zero init noise, or, during the warm-up, the teacher's:
-     each new episode is teacher-executed with probability beta, which falls
-     linearly from 1 to 0 over ``beta_iterations`` (then pure student).
+     student's action from zero init noise (``collect_noise_scale`` x N(0, I) if set),
+     or, during the warm-up, the teacher's: each new episode is teacher-executed with
+     probability beta, which falls linearly from 1 to 0 over ``beta_iterations`` (then
+     pure student).
   2. ``updates_per_iteration`` AdamW steps on batches of ``batch_size``: half from
      this rollout, half from the replay ring (only the rollout the first time),
      mode-stratified by ``inputs.mode_probabilities``; each step accumulates ``minibatch_size``
@@ -14,8 +15,9 @@ One iteration:
   3. The rollout joins the ring.
 
 The student's input normalizers record the collected observations until
-``norm_freeze_iteration``. Resets follow the env's ``ReturnSampler`` on the env
-rewards (low-return bins more often), as the teacher's training did.
+``norm_freeze_iteration``. A run started from a saved student (``init_student``) keeps
+that student's normalizers as they are. Resets follow the env's ``ReturnSampler`` on the
+env rewards (low-return bins more often), as the teacher's training did.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import json
 import os
 import signal
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -46,6 +48,8 @@ EVAL_CHECKPOINTS = "eval_checkpoints"
 PROGRESS = "progress.jsonl"
 """Every logged row with the full detail (per-mode MSE, beta, lr, timings, ``HOI/<object>``
 statistics); W&B gets only the dashboard keys."""
+INPUT_KEYS = ("keyframe_rule", "keyframe_history", "keyframe_feet")
+"""Input settings a run must share with the saved student it starts from."""
 
 # W&B dashboard, laid out like ProtoMotions' multimodal DAgger runs: ``train/``, ``system/``,
 # ``mode/<mode>/`` and ``fail_<mode>/`` (``EpisodeOutcomes``), plus ``eval/<mode>/``.
@@ -86,6 +90,10 @@ class DaggerCfg:
   teacher: TeacherCfg = field(default_factory=TeacherCfg)
   model: M.StudentModelCfg = field(default_factory=M.StudentModelCfg)
   inputs: StudentInputsCfg = field(default_factory=StudentInputsCfg)
+  init_student: str = ""
+  """Start from this ``student.pt`` instead of from scratch: its weights, its model cfg
+  (replacing ``model``) and its input normalizers, which stay frozen. The optimizer and
+  the replay start empty."""
 
   physics: str = "hw3"
   action_contract: str = "mjlab"
@@ -103,6 +111,10 @@ class DaggerCfg:
   replay_device: str = "cuda"
   beta_iterations: int = 1000
   """Teacher-executed share of new episodes: 1 at iteration 0, 0 from here on."""
+  collect_noise_scale: float = 0.0
+  """Init noise of the student's executed actions; 0 is the deterministic sampler of evaluation."""
+  collect_steps: int | None = None
+  """Euler steps of the student's executed actions; None: the model's ``num_denoise_steps``."""
 
   lr: float = 1e-4
   lr_warmup_updates: int = 1000
@@ -139,6 +151,19 @@ def load_student(path: str | Path, device: str) -> M.FlowStudent:
   student = M.FlowStudent(cfg).to(device)
   student.load_state_dict(payload["model"])
   return student
+
+
+def load_init_student(path: str | Path, inputs: StudentInputsCfg, device: str) -> tuple[M.FlowStudent, dict]:
+  """A saved ``student.pt`` to start a run from, and its payload. Raises if the run's
+  ``INPUT_KEYS`` settings differ from the ones the student was trained with."""
+  payload = torch.load(path, map_location=device, weights_only=False)
+  saved_inputs = payload.get("inputs_cfg", {})
+  for key in INPUT_KEYS:
+    if key in saved_inputs and saved_inputs[key] != getattr(inputs, key):
+      raise ValueError(f"inputs.{key} = {getattr(inputs, key)!r}, the student was trained with {saved_inputs[key]!r}")
+  student = M.FlowStudent(M.StudentModelCfg(**payload["model_cfg"])).to(device)
+  student.load_state_dict(payload["model"])
+  return student, payload
 
 
 def make_env(cfg, device: str):
@@ -182,8 +207,14 @@ class DaggerRunner:
     self.env.reset()
 
     self.teacher = Teacher(self.env, cfg.teacher, device)
+    start = "from scratch"
+    if cfg.init_student:
+      self.student, payload = load_init_student(cfg.init_student, cfg.inputs, device)
+      cfg = self.cfg = replace(cfg, model=self.student.cfg)
+      start = f"from {cfg.init_student} (iteration {payload.get('iteration')})"
     self.shape_points = library_shape_points(cfg.train_library, cfg.model.object_points).to(device)
-    self.student = M.FlowStudent(cfg.model).to(device)
+    if not cfg.init_student:
+      self.student = M.FlowStudent(cfg.model).to(device)
     self.inputs = StudentInputs(self.raw, cfg.inputs, cfg.model, self.shape_points, seed=cfg.seed)
     self.candidates = self.inputs.candidates
     self.optimizer = torch.optim.AdamW(
@@ -204,12 +235,15 @@ class DaggerRunner:
         physics=cfg.physics, action_contract=cfg.action_contract, device=device,
       )  # fmt: skip
     self.gen = torch.Generator(device=device).manual_seed(cfg.seed + 1)
-    self.teacher_exec = torch.ones(cfg.num_envs, dtype=torch.bool, device=device)
+    self.teacher_exec = torch.full((cfg.num_envs,), self.beta(0) > 0, dtype=torch.bool, device=device)
     self.iteration, self.updates = 0, 0
     self.outcomes = EpisodeOutcomes(MODES, self.raw.step_dt, cfg.outcome_window, device)
     self._stop = False
     n_params = sum(p.numel() for p in self.student.parameters())
-    print(f"[INFO] student: {n_params / 1e6:.1f} M parameters, {cfg.num_envs} worlds, teacher {cfg.teacher.checkpoint}")
+    print(
+      f"[INFO] student {start}: {n_params / 1e6:.1f} M parameters, {cfg.num_envs} worlds, "
+      f"teacher {cfg.teacher.checkpoint}"
+    )
 
   # ----------------------------------------------------------------- schedule
 
@@ -224,7 +258,7 @@ class DaggerRunner:
   def collect(self) -> tuple[TensorDict, dict[str, float]]:
     cfg, env, raw = self.cfg, self.env, self.raw
     n = cfg.num_envs
-    record = self.iteration < cfg.norm_freeze_iteration
+    record = self.iteration < cfg.norm_freeze_iteration and not cfg.init_student
     beta = self.beta(self.iteration)
     obs = env.get_observations()
     rows, stats = [], {"act_err": torch.zeros(3, device=self.device), "act_n": torch.zeros(3, device=self.device)}
@@ -235,7 +269,7 @@ class DaggerRunner:
       if record:
         self.student.record_normalization(td)
       label = self.teacher.act(obs).clone()
-      action = self.student.act(td)
+      action = self.student.act(td, cfg.collect_noise_scale, cfg.collect_steps)
       bad = ~torch.isfinite(action).all(-1)
       action = torch.where(bad[:, None], label, action)
       err = (action - label).square().mean(-1)
@@ -323,6 +357,7 @@ class DaggerRunner:
       "iteration": self.iteration,
       "updates": self.updates,
       "teacher": self.cfg.teacher.checkpoint,
+      "init_student": self.cfg.init_student or None,
     }
 
   def _trainer_state(self) -> dict:
