@@ -4,7 +4,8 @@ Every world hosts one fixed object variant (``world_variants``). Resets draw a
 start frame from that variant's clips only, from per-clip bins of
 ``bin_seconds`` laid over the frames where the reference has no robot body
 inside the object, and place the object at its reference pose (lifted out of
-the floor if the reference sinks it).
+the floor if the reference sinks it; moved by ``object_start_offset`` when a
+diagnostic asks for it).
 """
 
 from __future__ import annotations
@@ -19,7 +20,13 @@ import numpy as np
 import torch
 from mjlab.tasks.tracking.mdp.commands import MotionCommand, MotionCommandCfg
 from mjlab.utils.forward_kinematics import ForwardKinematics
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, sample_uniform
+from mjlab.utils.lab_api.math import (
+  quat_apply,
+  quat_apply_inverse,
+  quat_from_angle_axis,
+  quat_mul,
+  sample_uniform,
+)
 
 from supermimic.hoi import OBJECT_TYPES
 from supermimic.hoi.assets import OBJECT, OBJECT_FLOOR
@@ -127,6 +134,27 @@ def reference_penetration(
     phi, _ = sdf_query(lib, lib.frame_variant[f], local)
     depth[f] = (rad - phi).max(dim=-1).values
   return depth
+
+
+def offset_object_start(
+  pos: torch.Tensor, quat: torch.Tensor, root_pos: torch.Tensor, offset: tuple[float, float, float]
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Object start poses ``pos`` ``(N, 3)`` / ``quat`` ``(N, 4)`` moved by ``offset`` =
+  (radial m, lateral m, yaw deg). Radial is the ground-plane direction from
+  ``root_pos`` (the reference pelvis) to the object, lateral 90 degrees to its left
+  (counter-clockwise seen from above); the yaw turns the object about the vertical
+  through its origin. An object right above the pelvis is not moved sideways."""
+  radial, lateral, yaw = offset
+  d = pos[:, :2] - root_pos[:, :2]
+  u = d / torch.linalg.vector_norm(d, dim=-1, keepdim=True).clamp(min=1e-6)
+  left = torch.stack([-u[:, 1], u[:, 0]], dim=-1)
+  pos = pos.clone()
+  pos[:, :2] += radial * u + lateral * left
+  if yaw:
+    axis = torch.tensor([0.0, 0.0, 1.0], device=pos.device).expand(len(pos), 3)
+    turn = quat_from_angle_axis(torch.full((len(pos),), math.radians(yaw), device=pos.device), axis)
+    quat = quat_mul(turn, quat)
+  return pos, quat
 
 
 class HoiMotionCommand(MotionCommand):
@@ -245,6 +273,8 @@ class HoiMotionCommand(MotionCommand):
     frames = self.time_steps[env_ids]
     pos = self.lib.object_pos_w[frames]
     quat = self.lib.object_quat_w[frames]
+    if any(self.cfg.object_start_offset):
+      pos, quat = offset_object_start(pos, quat, self.motion.root_pos_w[frames], self.cfg.object_start_offset)
     # Retargeted references sometimes sink the object into the floor; start it
     # resting on the floor instead of letting the contact solver eject it.
     clearance = object_clearance(self.lib, self.world_variant[env_ids], pos, quat)
@@ -316,6 +346,9 @@ class HoiMotionCommandCfg(MotionCommandCfg):
   start_penetration: float = 0.01
   """Resets start only at frames where the reference sinks the robot's collision
   geometry at most this deep (m) into the object."""
+  object_start_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+  """Diagnostics: start the object off its reference pose by (radial m, lateral m,
+  yaw deg), see ``offset_object_start``; the reference itself is unchanged."""
 
   def build(self, env: ManagerBasedRlEnv) -> HoiMotionCommand:
     return HoiMotionCommand(self, env)
