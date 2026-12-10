@@ -13,15 +13,21 @@ closed loop, on the HOI teacher:
 3. The simulator is restored to the same snapshot and plays the same policy closed loop
    with its actions at every step shifted by ``+- delta``, ``delta = eps g / G`` with
    ``eps`` set so the largest element of ``delta`` is ``--deltas`` (raw action units).
+   With ``--perturb-steps N`` only the first ``N`` steps are shifted: ``g`` is cut to
+   those steps (``g_p``, norm ``G_p``) before it is scaled, and later steps play the policy
+   unchanged. ``N = 1`` tests the step-0 action gradient alone, ``dQ/da`` of the WM's
+   ``Q(s, a) = sum_k gamma^k r_k + gamma^H V(s_H)`` with the policy acting after ``a``.
    Its objective is the same one on the simulated states: the WM's reward functions,
    soft-termination survival and the critic at the last state.
-4. ``trust = (J_sim(+delta) - J_sim(-delta)) / (2 eps G)``: 1 means the simulator moves as
+4. ``trust = (J_sim(+delta) - J_sim(-delta)) / (2 eps G_p)``: 1 means the simulator moves as
    much as the gradient predicts. Also the WM's own finite difference along ``delta``,
    whether the two agree in sign, and two unperturbed replays as the noise floor.
 
-Bands are ``G`` over ``--train-median``, the batch median of G over training starts at
-this horizon (``wm_grad_tail.py``), and also over the windows' own median weighted back
-to the recording's mix of cells.
+Bands are ``G`` (the whole rollout's gradient norm, so the windows fall in the same bands
+whatever ``--perturb-steps``) over ``--train-median``, the batch median of G over training
+starts at this horizon (``wm_grad_tail.py``), and also over the windows' own median
+weighted back to the recording's mix of cells; with ``--perturb-steps`` also ``G_p`` over
+its weighted window median.
 
   python tools/hoi/wm_grad_trust.py --wandb-run E/P/ID --train-lib LIB --lib FULL_LIB \\
       --ckpt CKPT_DIR --windows WMGRAD_RUN_DIR --out DIR [--limit 256]
@@ -54,6 +60,15 @@ def scale_delta(g: torch.Tensor, delta_max: float) -> tuple[torch.Tensor, torch.
   unit = g / G[:, None, None]
   eps = delta_max / unit.flatten(1).abs().amax(dim=1).clamp(min=1e-30)
   return unit * eps[:, None, None], eps
+
+
+def leading_steps(g: torch.Tensor, n: int) -> torch.Tensor:
+  """``g`` ``(B, L, A)`` with the steps from ``n`` on set to zero; ``n <= 0`` keeps them all."""
+  if n <= 0:
+    return g
+  out = torch.zeros_like(g)
+  out[:, :n] = g[:, :n]
+  return out
 
 
 def clamp_frames(ends: torch.Tensor, m0: torch.Tensor, t: int) -> torch.Tensor:
@@ -214,37 +229,48 @@ class ClosedBrancher(WC.Brancher):
 
 
 def report(d: dict, windows: list[dict], cells: dict, cfg: dict) -> tuple[str, dict]:
-  H, deltas = cfg["horizon"], cfg["deltas"]
+  H, deltas, n = cfg["horizon"], cfg["deltas"], cfg["perturb_steps"]
   rng = np.random.default_rng(cfg["seed"])
   on = np.array([w["on_track"] == "True" for w in windows])[d["window"]]
   wts = WB.cell_weights(windows, cells, 32)[d["window"]]
   cls = np.array([w[f"class_h{H}"] for w in windows])[d["window"]]
   hchg = np.array([w[f"hand_change_h{H}"] == "True" for w in windows])[d["window"]]
-  G = d["G"]
-  ok_base = on & d["valid0"].all(1) & np.isfinite(G) & (G > 0)
+  G, Gp = d["G"], d["Gp"]
+  part = Gp / np.maximum(G, 1e-30)
+  ok_base = on & d["valid0"].all(1) & np.isfinite(G) & (G > 0) & (Gp > 0)
   med_w = WB.weighted_median(G[ok_base], wts[ok_base])
-  summary = {"windows": int(ok_base.sum()), "train_median": cfg["train_median"], "window_median": med_w}
+  med_wp = WB.weighted_median(Gp[ok_base], wts[ok_base])
+  summary = {"windows": int(ok_base.sum()), "perturb_steps": n, "train_median": cfg["train_median"],
+             "window_median": med_w, "window_median_perturbed": med_wp,
+             "perturbed_part_median": float(np.median(part[ok_base]))}  # fmt: skip
   rel = np.abs(d["J_wm0"] - d["J_sim0"][:, 0]) / np.maximum(np.abs(d["J_sim0"][:, 0]), 1e-9)
   summary["wm_vs_sim_unperturbed_rel_median"] = float(np.median(rel[ok_base]))
   summary["first_action_max_diff"] = float(d["first_diff"].max())
+  steps = "every step" if n <= 0 else f"only the first {n} step{'s' if n > 1 else ''} (later steps play the policy)"
   L = [f"# Closed-loop simulator trust of the WM gradient, by band: `{Path(cfg['out']).name}`", ""]
   L += [
     f"Checkpoint `{cfg['ckpt']}`; starts: {summary['windows']} on-track snapshots of `{cfg['windows']}`; H = {H}, "
-    "the training objective (closed loop, survival masking, critic bootstrap).",
+    f"the training objective (closed loop, survival masking, critic bootstrap). Actions shifted at {steps}.",
     "",
     f"- Unperturbed J, WM vs simulator: median relative gap {100 * summary['wm_vs_sim_unperturbed_rel_median']:.1f}%.",
     f"- First action, WM start vs restored simulator: max abs difference {summary['first_action_max_diff']:.2e}.",
     f"- Sim context of the restored worlds vs the snapshots: max abs difference {cfg['ctx_err']:.2e}; "
     f"per spec {cfg['ctx_err_by_spec']}; first mismatch {cfg['ctx_example']}.",
     f"- Median G: training starts {cfg['train_median']:.4g}; these windows (weighted) {med_w:.4g}.",
+    f"- Perturbed part of the gradient, G_p / G: median {summary['perturbed_part_median']:.3f}; "
+    f"median G_p (weighted) {med_wp:.4g}.",
     "",
   ]
-  for norm_name, med in (("training median", cfg["train_median"]), ("window median", med_w)):
-    r = G / med
+  norms = [("training median", "G / training median", G, cfg["train_median"]),
+           ("window median", "G / window median", G, med_w)]  # fmt: skip
+  if n > 0:
+    norms.append(("perturbed window median", "G_p / its window median", Gp, med_wp))
+  for norm_name, title, val, med in norms:
+    r = val / med
     b = np.searchsorted(np.asarray(BANDS[1:-1]), r, side="right")
-    L += [f"## Bands of G / {norm_name}", ""]
+    L += [f"## Bands of {title}", ""]
     for di, dm in enumerate(deltas):
-      pred = 2 * d["eps"][:, di] * G
+      pred = 2 * d["eps"][:, di] * Gp
       ds = d["J_sim"][:, di, 0] - d["J_sim"][:, di, 1]
       dw = d["J_wm"][:, di, 0] - d["J_wm"][:, di, 1]
       noise = np.abs(d["J_sim0"][:, 0] - d["J_sim0"][:, 1])
@@ -254,9 +280,9 @@ def report(d: dict, windows: list[dict], cells: dict, cfg: dict) -> tuple[str, d
         f"### max |delta| = {dm}",
         "",
         "| G / median | windows | share (weighted) | trust (sim), median | trust, sum ratio [95%] | WM finite diff | "
-        "sign agrees | confirmed slope (trust x G/med) | replica gap / predicted | hand_object | "
+        "sign agrees | confirmed slope (trust x G/med) | replica gap / predicted | G_p / G | hand_object | "
         "of which contact changes | foot_object |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
       ]
       rows = []
       for i, (lo, hi) in enumerate(zip(BANDS[:-1], BANDS[1:], strict=True)):
@@ -275,14 +301,14 @@ def report(d: dict, windows: list[dict], cells: dict, cfg: dict) -> tuple[str, d
           "trust": float(np.median(trust[m])), "trust_sum": float(ds[m].sum() / pred[m].sum()),
           "trust_sum_ci": [float(x) for x in np.quantile(boots, [0.025, 0.975])], "fd": float(np.median(fd[m])),
           "sign": float(np.mean(np.sign(ds[m]) == np.sign(pred[m]))), "slope": float(np.median(trust[m] * r[m])),
-          "noise": float(np.median(noise[m] / pred[m])),
+          "noise": float(np.median(noise[m] / pred[m])), "part": float(np.median(part[m])),
         }  # fmt: skip
         rows.append(row)
         lo_ci, hi_ci = row["trust_sum_ci"]
         L.append(
           f"| {row['band']} | {row['windows']} | {100 * row['share']:.1f}% | {row['trust']:.2f} | "
           f"{row['trust_sum']:.2f} [{lo_ci:.2f}, {hi_ci:.2f}] | {row['fd']:.2f} | "
-          f"{100 * row['sign']:.0f}% | {row['slope']:.2f} | {row['noise']:.2f} | {pc(ho):.0f}% | "
+          f"{100 * row['sign']:.0f}% | {row['slope']:.2f} | {row['noise']:.2f} | {row['part']:.2f} | {pc(ho):.0f}% | "
           f"{100 * hchg[ho].mean() if ho.any() else float('nan'):.0f}% | {pc(m & (cls == 'foot_object')):.0f}% |"
         )
       summary[f"{norm_name}/delta{dm}"] = rows
@@ -296,6 +322,7 @@ def main() -> None:
     ap.add_argument(a, required=True)
   ap.add_argument("--horizon", type=int, default=32)
   ap.add_argument("--deltas", default="0.05,0.01", help="largest element of the perturbation, raw action units")
+  ap.add_argument("--perturb-steps", type=int, default=0, help="shift only the first N steps' actions (0 = all)")
   ap.add_argument("--train-median", type=float, default=0.3483, help="batch median of G over training starts")
   ap.add_argument("--chunk", type=int, default=512, help="windows per WM gradient pass")
   ap.add_argument("--limit", type=int, default=0, help="only the first N on-track windows (pilot)")
@@ -310,6 +337,8 @@ def main() -> None:
   H = args.horizon
   if H > 32:
     raise ValueError("the windows were recorded valid for 32 steps")
+  if args.perturb_steps > H:
+    raise ValueError("--perturb-steps is longer than the horizon")
 
   from supermimic.envs.world_model_env import WorldModelEnv
   from supermimic.hoi import evaluate
@@ -340,7 +369,8 @@ def main() -> None:
   wm.motion = ev.cmd.motion  # the replayed library, not the training one
   scorer = WC.Scorer(ev.rep, ev.cmd.motion, wm, gamma, survival)
   obj = Objective(ev, wm, scorer, learner.actor, learner.critic, learner._v_max, gamma, survival)
-  print(f"[cfg] gamma {gamma}, survival {survival}, H {H}, actor obs {runner.cfg.actor_obs}, deltas {deltas}", flush=True)
+  print(f"[cfg] gamma {gamma}, survival {survival}, H {H}, actor obs {runner.cfg.actor_obs}, deltas {deltas}, "
+        f"perturbed steps {args.perturb_steps or 'all'}", flush=True)  # fmt: skip
 
   state = torch.load(src / "windows_state.pt", map_location="cpu", weights_only=False)
   win = {k: v.to(device) for k, v in state["win"].items()}
@@ -358,7 +388,8 @@ def main() -> None:
     idx.sort()
   brancher = ClosedBrancher(ev, win, scorer, obj)
   A = ev.env.num_actions
-  res = {k: [] for k in ("window", "G", "eps", "J_wm0", "J_wm", "J_sim", "valid", "J_sim0", "valid0", "first_diff")}
+  keys = ("window", "G", "Gp", "eps", "J_wm0", "J_wm", "J_sim", "valid", "J_sim0", "valid0", "first_diff")
+  res = {k: [] for k in keys}
   ctx_err = 0.0
   for lo in range(0, len(idx), args.chunk):
     wi = torch.as_tensor(idx[lo : lo + args.chunk], device=device)
@@ -366,9 +397,11 @@ def main() -> None:
     st = {k: win[k][wi] for k in ("full", "prev_action", "prev_cmd", "sim_ctx", "m")}
     J0, g, first_wm = obj.imagine(st, H, grad=True)
     G = g.flatten(1).norm(dim=1)
+    gp = leading_steps(g, args.perturb_steps)
+    Gp = gp.flatten(1).norm(dim=1)
     offs, eps, Jwm = [torch.zeros_like(g), torch.zeros_like(g)], [], []
     for dm in deltas:
-      dl, e = scale_delta(g, dm)
+      dl, e = scale_delta(gp, dm)
       eps.append(e)
       Jwm.append(torch.stack([obj.imagine(st, H, offsets=s * dl)[0] for s in (1, -1)], dim=1))
       offs += [dl, -dl]
@@ -379,7 +412,7 @@ def main() -> None:
     Js, vs = sim["J"].view(b, S), sim["valid"].view(b, S)
     first_diff = (sim["first"].view(b, S, A)[:, 0] - first_wm).abs().amax(-1)
     rec = {
-      "window": wi, "G": G, "eps": torch.stack(eps, 1), "J_wm0": J0, "J_wm": torch.stack(Jwm, 1),
+      "window": wi, "G": G, "Gp": Gp, "eps": torch.stack(eps, 1), "J_wm0": J0, "J_wm": torch.stack(Jwm, 1),
       "J_sim": Js[:, 2:].reshape(b, len(deltas), 2), "valid": vs[:, 2:].reshape(b, len(deltas), 2),
       "J_sim0": Js[:, :2], "valid0": vs[:, :2], "first_diff": first_diff,
     }  # fmt: skip

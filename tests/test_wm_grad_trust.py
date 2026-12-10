@@ -26,3 +26,16 @@ def test_clamp_frames_holds_the_last_frame_of_a_clip():
   assert T.clamp_frames(ends, m0, 0).tolist() == [0, 8, 12, 39]
   assert T.clamp_frames(ends, m0, 5).tolist() == [5, 9, 17, 39]
   assert T.clamp_frames(ends, m0, 20).tolist() == [9, 9, 24, 39]
+
+
+def test_leading_steps_perturbs_only_the_first_steps():
+  g = torch.randn(4, 6, 3)
+  assert torch.equal(T.leading_steps(g, 0), g)
+  gp = T.leading_steps(g, 1)
+  assert torch.equal(gp[:, 0], g[:, 0])
+  assert not gp[:, 1:].any()
+  d, eps = T.scale_delta(gp, 0.05)
+  assert not d[:, 1:].any()
+  assert torch.allclose(d[:, 0].abs().amax(-1), torch.full((4,), 0.05))
+  # The full gradient's change along a step-0 delta is the step-0 part's: 2 eps |g_0|.
+  assert torch.allclose(2 * (g * d).sum((1, 2)), 2 * eps * g[:, 0].norm(dim=-1), rtol=1e-5)
