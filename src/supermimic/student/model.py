@@ -360,6 +360,11 @@ class FlowStudent(nn.Module):
   def x0_pred(self, td: TensorDict, a_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     return self._head_x0(self.encode_cond(td), a_t, t)
 
+  def head_x0(self, feat: torch.Tensor, a_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """The head's x0 prediction (B, D) at the noisy action ``a_t`` and flow time ``t`` (B, 1),
+    given the condition feature ``feat`` (``encode_cond``)."""
+    return self._head_x0(feat, a_t, t)
+
   def sample(self, feat: torch.Tensor, a: torch.Tensor, steps: int | None = None) -> torch.Tensor:
     """The Euler sampler from the start ``a`` (already scaled; t = 0 is noise, 1 the
     action) over ``steps`` (default ``num_denoise_steps``) equal steps, given the
