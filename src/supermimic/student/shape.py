@@ -4,6 +4,8 @@ The libraries carry each variant's convex collision hulls (object body frame),
 not its visual mesh. The surface of their union stands in for the mesh: points
 are sampled on every hull face by area, those inside another hull are dropped,
 and ProtoMotions' deterministic farthest-point sampling keeps ``count`` of them.
+For augmentation ``library_shape_bank`` precomputes further sets per variant, each
+from another surface sample and a random FPS start.
 """
 
 from __future__ import annotations
@@ -52,14 +54,19 @@ def union_surface_points(hull_files: list[str], samples: int = 20000, seed: int 
   return pts[~inside_other]
 
 
-def farthest_point_sample(points: torch.Tensor, count: int = 128) -> torch.Tensor:
-  """ProtoMotions' deterministic FPS (``envs/hoi/object_observations.py``)."""
+def farthest_point_sample(points: torch.Tensor, count: int = 128, start: int | None = None) -> torch.Tensor:
+  """ProtoMotions' deterministic FPS (``envs/hoi/object_observations.py``): it starts at the
+  point farthest from the centroid, or with ``start`` at that index (modulo the number of
+  distinct points, in ``torch.unique`` order)."""
   points = torch.unique(points.float(), dim=0)
   if len(points) < count:
     raise ValueError("FPS needs at least count distinct points")
   selected = torch.empty(count, dtype=torch.long)
   distance = torch.full((len(points),), float("inf"))
-  nxt = (points - points.mean(0)).square().sum(-1).argmax()
+  if start is None:
+    nxt = (points - points.mean(0)).square().sum(-1).argmax()
+  else:
+    nxt = torch.tensor(int(start) % len(points))
   for i in range(count):
     selected[i] = nxt
     distance = torch.minimum(distance, (points - points[nxt]).square().sum(-1))
@@ -70,6 +77,22 @@ def farthest_point_sample(points: torch.Tensor, count: int = 128) -> torch.Tenso
 
 def library_shape_points(library: str | Path, count: int = 128) -> torch.Tensor:
   """``(num_variants, count, 3)`` local surface points, in the library's variant order."""
-  return torch.stack(
-    [farthest_point_sample(torch.from_numpy(union_surface_points(list(v.hull_files))), count) for v in read_variants(library)]
-  )
+  return library_shape_bank(library, count, groups=1)[:, 0]
+
+
+def shape_point_sets(hull_files: list[str], count: int = 128, groups: int = 1) -> torch.Tensor:
+  """``(groups, count, 3)`` FPS point sets of one object. Set 0 is the deterministic one
+  (surface sample seed 0, FPS from the point farthest from the centroid); set g >= 1 takes
+  the surface sample of seed g and starts its FPS at a random point."""
+  sets = []
+  for g in range(groups):
+    surface = torch.from_numpy(union_surface_points(list(hull_files), seed=g))
+    start = None if g == 0 else int(np.random.default_rng(10_000 + g).integers(1 << 30))
+    sets.append(farthest_point_sample(surface, count, start))
+  return torch.stack(sets)
+
+
+def library_shape_bank(library: str | Path, count: int = 128, groups: int = 1) -> torch.Tensor:
+  """``(num_variants, groups, count, 3)``: ``shape_point_sets`` of every variant, in the
+  library's variant order."""
+  return torch.stack([shape_point_sets(list(v.hull_files), count, groups) for v in read_variants(library)])

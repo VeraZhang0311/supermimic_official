@@ -22,7 +22,18 @@ The student is ProtoMotions' latest keyframe recipe, variant v3 of arm E, traine
     deadline drawn by `ultra_speed_dense` (1–2 s while the reference object is slower than 0.2 m/s,
     else 0.5–1 s, capped at the clip end), the 2 previous keyframes at negative times, root / hands+feet
     / object each visible with p 0.8 per episode, hand rotation with p 0.5.
-  The object history and shape are seen in every mode; only the planner shows object targets.
+  - object (this branch, not in ProtoMotions): no robot reference at all, only the reference
+    object pose (pose9 in the current torso heading frame) at 1, 5, 10, 15, 25, 40, 50, 75, 100,
+    150 frames ahead (0.02–3 s), re-read every step and clamped to the clip's last frame like the
+    dense slots; one token per offset (the shared object pose encoder, a fourth object type
+    embedding, the offset's time embedding).
+  The object history and shape are seen in every mode; the planner and object modes show object
+  targets. Training mix (user, 2026-12-09): vr3pt / planner / object 0.2 / 0.4 / 0.4, dense off
+  (the 27k student: dense / vr3pt / planner 0.4 / 0.2 / 0.4).
+- **Shape augmentation** (this branch): 32 FPS point sets per object variant (set 0 the
+  deterministic one, the others from another surface sample and a random FPS start); each
+  training episode takes one at random and adds per-point uniform noise of ±5 mm, drawn anew for
+  every update batch. Evaluation uses set 0 without noise.
 - **Noise**: zero flow init noise when collecting and evaluating (v2f_zero); student-only sensor
   noise on the proprio history (gyro 0.2 rad/s, joints 0.01 rad, joint velocity 0.5 rad/s, gravity
   0.05 rad) and on the object pose (per frame 5 mm / 0.02 rad, per episode bias 10 mm / 0.03 rad).
@@ -38,7 +49,7 @@ The student is ProtoMotions' latest keyframe recipe, variant v3 of arm E, traine
 | learning rate | per group, 1e-4 new encoders, 3e-5 pretrained, 1.8e-5 head | 1e-4 for all, linear warm-up over 1000 updates (user, 2026-11-30) |
 | normalizers | v5's, frozen | recorded from collected (unmasked) observations until iteration 2000, then frozen |
 | rollout | student only from iteration 1, 1024 worlds × 16 steps | teacher executes a share β of new episodes, β 1 → 0 over 1000 iterations; 4096 worlds × 4 steps |
-| mode mix | 0.3 / 0.3 / 0.4 | 0.4 / 0.2 / 0.4 (dense / vr3pt / planner, user) |
+| mode mix | 0.3 / 0.3 / 0.4 | 27k: 0.4 / 0.2 / 0.4 (dense / vr3pt / planner); now vr3pt / planner / object 0.2 / 0.4 / 0.4 (user) |
 | VR head | dummy body 0.4 m above the pelvis | hw3's head (mid360) frame on `torso_link` (user) |
 | hands | rubber_hand, wrist_yaw_link + (0.12, 0, 0) | same offset on mjlab's wrist_yaw_link |
 | shape points | object mesh | union surface of the library's collision hulls, FPS 128 |
@@ -54,7 +65,8 @@ ahead reads frame `time_steps - 1 + s` (clamped to the clip's last frame, its ti
 ## W&B dashboard
 
 Project `supermimic_hoi_dagger`, laid out like ProtoMotions' multimodal DAgger runs
-(`hoi-multimodal-dagger`), one row every 10 iterations (step = iteration):
+(`hoi-multimodal-dagger`), one row every 10 iterations (step = iteration). The per-mode charts (`mode/`, `fail_`, `eval/`) cover the trained modes only
+(vr3pt, planner, object; dense is off):
 
 - `train/`: `action_teacher_MSE` (student vs teacher action on the collected states, all modes),
   `mean_HOI_reward` (the env reward per step: the weighted sum of all 15 reward terms, body tracking
@@ -77,14 +89,17 @@ directory's `progress.jsonl`, and every evaluation's full metrics to its
 
 ## Videos
 
-`tools/hoi/render_student.py` replays the held-out evaluation with a saved `student.pt` in all three
-modes (`rollout`, cluster GPU), picks clips per object by one mode's verdict (`bundle`, default dense,
+`tools/hoi/render_student.py` replays the held-out evaluation with a saved `student.pt` in each
+mode (`rollout`, cluster GPU), picks clips per object by one mode's verdict (`bundle`, default dense,
 2 passing and 3 failing of 5 per object; `--select all` takes the clips that pass in the most modes)
 and renders them locally with MuJoCo (`render`): one panel
 per mode under a shared camera: the dense panel with the reference as a translucent blue ghost, the
 vr3pt panel with the reference paths of the head and hands over a 1 s window (the last 0.5 s faint,
 the next 0.5 s bright, the seven target slots as dots), the planner panel with its current and past
-keyframes (pelvis with heading, hands, feet, object pose) in yellow. The clips are concatenated after a title card into one `all.mp4`. The replay is a new run of
+keyframes (pelvis with heading, hands, feet, object pose) in yellow, the object panel with the
+object goals in yellow (the path of their origins with a dot per offset, the object at each goal fading
+with the time ahead, one ghost for goals that coincide; `--modes vr3pt,planner,object`, the default
+now). The clips are concatenated after a title card into one `all.mp4`. The replay is a new run of
 the nondeterministic evaluation, so a few verdicts can differ from the in-training one.
 
 ## Evaluation

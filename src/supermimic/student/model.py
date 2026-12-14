@@ -20,7 +20,9 @@ current proprio token):
               slots 1..H past keyframes
   object      10-frame sensed object pose history (pose9, never dropped), the
               object keyframe and its H past keyframes; with ``use_shape`` one
-              PointNet token of 128 local surface points
+              PointNet token of 128 local surface points; with
+              ``object_goal_steps`` the object goal trajectory (object mode): one
+              pose9 token per future offset, a fourth object type embedding
 
 Every condition token carries a sinusoidal embedding of its time offset
 (seconds x ``cond_time_scale``). Two v5 token families that the HOI modes
@@ -59,7 +61,10 @@ PAST_OBJECT = "past_object"  # [B, H, 9]
 PAST_OBJECT_MASK = "past_object_mask"  # [B, H]
 PAST_OBJECT_TIME = "past_object_time"  # [B, H] seconds since (<= 0)
 SHAPE = "object_shape"  # [B, P, 3]
-MODE = "mode"  # [B] 0 dense, 1 vr3pt, 2 planner (bookkeeping only)
+OBJECT_GOAL = "object_goal"  # [B, G, 9] reference object pose ahead (object mode)
+OBJECT_GOAL_TIMES = "object_goal_times"  # [B, G] seconds ahead
+OBJECT_GOAL_MASK = "object_goal_mask"  # [B, G]
+MODE = "mode"  # [B] 0 dense, 1 vr3pt, 2 planner, 3 object (bookkeeping only)
 INIT_NOISE = "init_noise"  # [B, action_dim] optional sampler start
 EXPERT_ACTION = "expert_action"  # [B, action_dim] teacher label (replay only)
 
@@ -86,6 +91,9 @@ class StudentModelCfg:
   use_shape: bool = True
   """Arm E (v3): one PointNet token of the object's local surface points; False = arm D."""
   object_points: int = 128
+  object_goal_steps: int = 0
+  """Object goal trajectory tokens (object mode); 0 = none, the three-mode students
+  (``DaggerCfg`` turns them on)."""
 
   d_model: int = 512
   encoder_num_layers: int = 4
@@ -102,7 +110,7 @@ class StudentModelCfg:
   time_logit_mean: float = -0.4
   time_logit_std: float = 1.0
   condition_mask_keys: tuple[str, ...] = field(
-    default=(DENSE_MASK, CART_MASK, WAYPOINT_MASK, KEYFRAME_OBJECT_MASK, PAST_OBJECT_MASK)
+    default=(DENSE_MASK, CART_MASK, WAYPOINT_MASK, KEYFRAME_OBJECT_MASK, PAST_OBJECT_MASK, OBJECT_GOAL_MASK)
   )
 
 
@@ -215,7 +223,8 @@ class FlowStudent(nn.Module):
     self.root_waypoint_encoder = _mlp(4, d)
     self.root_waypoint_embedding = nn.Parameter(torch.zeros(1, d))
     self.object_pose_encoder = _mlp(9, d)
-    self.object_type_embeddings = nn.Parameter(torch.zeros(3, d))  # history, keyframe, shape
+    # history, keyframe, shape (, goal trajectory)
+    self.object_type_embeddings = nn.Parameter(torch.zeros(4 if cfg.object_goal_steps else 3, d))
     if cfg.use_shape:
       self.object_point_mlp = nn.Sequential(
         nn.Linear(3, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU(), nn.Linear(128, 128), nn.SiLU()
@@ -247,6 +256,8 @@ class FlowStudent(nn.Module):
       keys += [PAST_OBJECT, PAST_OBJECT_MASK, PAST_OBJECT_TIME]
     if self.cfg.use_shape:
       keys.append(SHAPE)
+    if self.cfg.object_goal_steps:
+      keys += [OBJECT_GOAL, OBJECT_GOAL_TIMES, OBJECT_GOAL_MASK]
     return keys
 
   @torch.no_grad()
@@ -347,6 +358,14 @@ class FlowStudent(nn.Module):
       shape = self.object_shape_projection(self.object_point_mlp(points).amax(dim=1))
       tokens.append((shape + self.object_type_embeddings[2])[:, None])
       pads.append(torch.zeros(b, 1, dtype=torch.bool, device=device))
+    if cfg.object_goal_steps:
+      g = cfg.object_goal_steps
+      visible = td[OBJECT_GOAL_MASK].float().view(b, g) > 0.5
+      value = td[OBJECT_GOAL].float().view(b, g, 9).masked_fill(~visible.unsqueeze(-1), 0.0)
+      ahead = td[OBJECT_GOAL_TIMES].float().view(b, g).masked_fill(~visible, 0.0)
+      token = self.object_pose_encoder(value) + self.object_type_embeddings[3] + self._time_tokens(ahead)
+      tokens.append(token.masked_fill(~visible.unsqueeze(-1), 0.0))
+      pads.append(~visible)
 
     out = self.cond_encoder(torch.cat(tokens, dim=1), src_key_padding_mask=torch.cat(pads, dim=1))
     return out[:, current]

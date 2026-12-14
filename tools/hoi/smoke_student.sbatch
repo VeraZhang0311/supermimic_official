@@ -1,7 +1,7 @@
 #!/bin/bash
 # Short end-to-end check of the DAgger student on one GPU, W&B offline:
 #   1. 40 iterations at 512 worlds (the teacher plays the eval harness first,
-#      all three modes are evaluated at iteration 30);
+#      the trained modes are evaluated at iteration 30);
 #   2. a resume of that run to iteration 50;
 #   3. a resumed run stopped by SIGTERM, which must save its trainer state.
 #   sbatch -p batch -q normal --gres=gpu:l40s:1 tools/hoi/smoke_student.sbatch [extra args...]

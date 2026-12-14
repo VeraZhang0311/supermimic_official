@@ -7,16 +7,31 @@ import math
 import numpy as np
 import torch
 from mjlab.utils.lab_api.math import quat_from_euler_xyz
+from tensordict import TensorDict
 
+from supermimic.student import model as M
 from supermimic.student.condition import (
+  MODES,
+  OBJECT,
+  SHAPE_GROUP,
+  VARIANT,
   GateState,
+  StudentInputsCfg,
+  compact,
+  expand,
   heading_inverse,
+  mode_probabilities,
   pose9,
   rewind_target,
   root_payload,
   rot6,
+  trained_modes,
 )
-from supermimic.student.shape import farthest_point_sample, union_surface_points
+from supermimic.student.shape import (
+  farthest_point_sample,
+  shape_point_sets,
+  union_surface_points,
+)
 
 
 def yaw(angle: float, n: int = 1) -> torch.Tensor:
@@ -128,3 +143,53 @@ def test_gate_fields_and_summary():
   assert out["all/gate/completed_rate"] == 1.0 and out["all/gate/clean_rate"] == 0.5
   assert out["box/gate/keyframe_reach_rate"] == 8 / 9 and out["hand/gate/keyframe_first_rate"] == 6 / 9
   assert out["all/gate/holds_per_clip"] == 1.5
+
+
+def test_point_sets_start_with_the_deterministic_fps(tmp_path):
+  a, b = tmp_path / "a.obj", tmp_path / "b.obj"
+  _write_cube(a, (0.0, 0.0, 0.0), 0.5)
+  _write_cube(b, (0.5, 0.0, 0.0), 0.5)
+  files = [str(a), str(b)]
+  sets = shape_point_sets(files, 32, groups=4)
+  assert sets.shape == (4, 32, 3)
+  torch.testing.assert_close(sets[0], farthest_point_sample(torch.from_numpy(union_surface_points(files)), 32))
+  torch.testing.assert_close(sets, shape_point_sets(files, 32, groups=4))  # reproducible
+  for g in range(1, 4):
+    assert not torch.allclose(sets[g], sets[0])
+  pts = torch.from_numpy(union_surface_points(files))
+  assert not torch.equal(farthest_point_sample(pts, 32, start=7), farthest_point_sample(pts, 32))
+
+
+def test_mode_probabilities_cover_every_mode():
+  assert MODES[OBJECT] == "object"
+  assert mode_probabilities(StudentInputsCfg()) == (0.0, 0.2, 0.4, 0.4)
+  assert trained_modes(StudentInputsCfg()) == [1, 2, 3]
+  # A saved three-mode config (the 27k student) reads as object 0.
+  assert mode_probabilities(StudentInputsCfg(mode_probabilities=(0.4, 0.2, 0.4))) == (0.4, 0.2, 0.4, 0.0)
+  for bad in ((0.5, -0.1, 0.6, 0.0), (0.0, 0.0, 0.0, 0.0), (0.2,) * 5):
+    try:
+      mode_probabilities(StudentInputsCfg(mode_probabilities=bad))
+    except ValueError:
+      continue
+    raise AssertionError(bad)
+
+
+def test_replay_keeps_the_point_set_and_redraws_its_noise():
+  b, k, nb, cand = 5, 7, 33, torch.tensor([30, 31, 32, 4, 5])
+  bank = torch.randn(3, 4, 16, 3)  # variants, groups, points
+  td = TensorDict(
+    {M.CART: torch.randn(b, k, nb, 12), M.CART_MASK: torch.zeros(b, k, nb, 3), M.SHAPE: torch.zeros(b, 16, 3),
+     M.MODE: torch.zeros(b, dtype=torch.long)},
+    batch_size=[b],
+  )  # fmt: skip
+  variant, group = torch.tensor([0, 1, 2, 1, 0]), torch.tensor([3, 0, 1, 2, 3])
+  stored = compact(td, cand, variant, group)
+  assert M.SHAPE not in stored.keys() and torch.equal(stored[SHAPE_GROUP], group)
+  clean = expand(stored, cand, nb, bank)
+  assert torch.equal(clean[M.SHAPE], bank[variant, group]) and VARIANT not in clean.keys()
+  assert torch.equal(clean[M.CART][:, :, cand], td[M.CART][:, :, cand])
+  noisy = expand(stored, cand, nb, bank, shape_noise=0.005, generator=torch.Generator().manual_seed(0))
+  diff = noisy[M.SHAPE] - bank[variant, group]
+  assert 0 < float(diff.abs().max()) <= 0.005
+  # One point set per variant (the 27k student's) still works, as set 0.
+  assert torch.equal(expand(compact(td, cand, variant), cand, nb, bank[:, 0])[M.SHAPE], bank[variant, 0])

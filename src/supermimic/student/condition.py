@@ -1,10 +1,12 @@
-"""The student's inputs on the Supermimic HOI env: ProtoMotions' three modes.
+"""The student's inputs on the Supermimic HOI env: ProtoMotions' three modes and an
+object-only mode.
 
 Port of ``protomotions/envs/hoi/multimodal_keyframe_condition.py`` (variant v3,
 arm E) onto Supermimic's reference library, sampled at integer frames (50 Hz).
 
-Modes, drawn per episode with probabilities 0.4 / 0.2 / 0.4 (ProtoMotions: 0.3 / 0.3 / 0.4;
-the replay draws its update batches with the same quotas):
+Modes, drawn per episode with ``mode_probabilities`` (default dense / vr3pt / planner /
+object = 0 / 0.2 / 0.4 / 0.4; the 27k student was 0.4 / 0.2 / 0.4 / -, ProtoMotions
+0.3 / 0.3 / 0.4 / -; the replay draws its update batches with the same quotas):
 
   0 dense    reduced64 whole-body reference at the seven standard slots
              (1, 2, 5, 7, 12, 18, 25 frames ahead)
@@ -20,6 +22,10 @@ the replay draws its update batches with the same quotas):
              keyframes shown before the current one (newest first) stay visible as
              past keyframes at time = deadline - now <= 0 (root waypoint slots
              1..H, cartesian slots 1..H, past object tokens).
+  3 object   no robot reference at all: the reference object pose at the
+             ``object_goal_frames`` ahead (1, 5, 10, 15, 25, 40, 50, 75, 100, 150 frames,
+             0.02-3 s), re-read every step and clamped to the clip's last frame like
+             the dense slots.
 
 Evaluation can gate the planner's keyframes on completion (``KeyframeGate``): a
 keyframe missed at its deadline is held and the reference clock goes back, instead
@@ -28,7 +34,9 @@ of the next one coming regardless.
 All modes: the proprio history (10 frames) and the sensed object pose history
 (10 frames) with student-only sensor noise, and the object's 128 local surface
 points. Every pose is in the current torso heading frame with the current torso
-as origin.
+as origin. In training (``noise``) each episode also takes one of the variant's
+``shape_groups`` precomputed FPS point sets at random and adds per-point uniform
+noise of ``shape_noise`` m; evaluation uses set 0 (the deterministic FPS) clean.
 
 Frames: at a decision, ``cmd.time_steps`` is the reference frame the next state
 is scored against (mjlab advances it right after writing a reset state), so the
@@ -60,10 +68,13 @@ from supermimic.student import model as M
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
 
-MODES = ("dense", "vr3pt", "planner")
-DENSE, VR3PT, PLANNER = range(3)
-MODE_PROBABILITIES = (0.40, 0.20, 0.40)  # the user's mix (2026-11-30); ProtoMotions v3: 0.3 / 0.3 / 0.4
+MODES = ("dense", "vr3pt", "planner", "object")
+DENSE, VR3PT, PLANNER, OBJECT = range(4)
+MODE_PROBABILITIES = (0.0, 0.20, 0.40, 0.40)  # the user's mix (2026-12-09); 27k: 0.4 / 0.2 / 0.4 / -
 STANDARD_STEPS = (1, 2, 5, 7, 12, 18, 25)
+OBJECT_GOAL_FRAMES = (1, 5, 10, 15, 25, 40, 50, 75, 100, 150)  # 0.02 ... 3 s at 50 Hz (user, 2026-12-09)
+SHAPE_GROUPS = 32  # precomputed FPS point sets per object variant
+SHAPE_NOISE = 0.005  # m, per-point uniform noise on the training point sets
 VISIBILITY_PROBABILITY = 0.8  # root, hands (+feet), object; per planner episode
 HAND_ROTATION_PROBABILITY = 0.5
 SPEED_THRESHOLD = 0.2  # m/s of the reference object when a keyframe is drawn
@@ -91,12 +102,31 @@ CART_CANDIDATES = ("head", "left_hand", "right_hand", *FOOT_BODIES)
 
 @dataclass
 class StudentInputsCfg:
-  mode_probabilities: tuple[float, float, float] = MODE_PROBABILITIES
+  mode_probabilities: tuple[float, ...] = MODE_PROBABILITIES
+  """Per ``MODES``; a saved three-mode config reads as object 0."""
   keyframe_rule: str = "ultra_speed_dense"
   keyframe_history: int = 2
   keyframe_feet: bool = True
+  object_goal_frames: tuple[int, ...] = OBJECT_GOAL_FRAMES
+  """Object mode: frames ahead of the current one whose reference object pose is shown."""
   noise: bool = True
-  """Student-only sensor noise (proprio and object pose); off in evaluation."""
+  """Student-only sensor noise (proprio and object pose) and shape augmentation (a random
+  point set of ``shape_groups``, ``shape_noise``); off in evaluation."""
+  shape_groups: int = SHAPE_GROUPS
+  shape_noise: float = SHAPE_NOISE
+
+
+def mode_probabilities(cfg: StudentInputsCfg) -> tuple[float, ...]:
+  """``cfg.mode_probabilities`` over all ``MODES`` (missing trailing modes are 0)."""
+  probs = tuple(float(p) for p in cfg.mode_probabilities)
+  if len(probs) > len(MODES) or any(p < 0 for p in probs) or not sum(probs) > 0:
+    raise ValueError(f"mode_probabilities {probs} must be non-negative over {MODES}")
+  return probs + (0.0,) * (len(MODES) - len(probs))
+
+
+def trained_modes(cfg: StudentInputsCfg) -> list[int]:
+  """The modes drawn with a positive probability."""
+  return [m for m, p in enumerate(mode_probabilities(cfg)) if p > 0]
 
 
 @dataclass
@@ -261,7 +291,19 @@ class StudentInputs:
     self.standard = torch.tensor(STANDARD_STEPS, device=self.device)
     if len(STANDARD_STEPS) != model_cfg.num_times:
       raise ValueError("the model's num_times must be the seven standard slots")
-    self.shape_points = shape_points.to(self.device)
+    # (variants, groups, points, 3); a (variants, points, 3) tensor is one group.
+    bank = shape_points if shape_points.dim() == 4 else shape_points[:, None]
+    self.shape_bank = bank.to(self.device)
+    self.probabilities = mode_probabilities(cfg)
+    if forced_mode is not None and not 0 <= forced_mode < len(MODES):
+      raise ValueError(f"forced_mode must index {MODES}")
+    goals = model_cfg.object_goal_steps
+    if goals and goals != len(cfg.object_goal_frames):
+      raise ValueError(f"the model has {goals} object goal tokens, object_goal_frames {len(cfg.object_goal_frames)}")
+    uses_object = forced_mode == OBJECT if forced_mode is not None else self.probabilities[OBJECT] > 0
+    if uses_object and not goals:
+      raise ValueError("object mode needs a model with object goal tokens (object_goal_steps)")
+    self.goal_frames = torch.tensor(cfg.object_goal_frames, dtype=torch.long, device=self.device)
     self.forced_mode, self.all_visible = forced_mode, all_visible
     self.gen = torch.Generator(device=self.device).manual_seed(seed)
 
@@ -282,6 +324,8 @@ class StudentInputs:
     self.proprio_noise = torch.zeros(n, steps, dim, device=dev)
     self.object_world = torch.zeros(n, model_cfg.object_history_steps, 7, device=dev)
     self.object_world[..., 3] = 1.0
+    self.shape_group = torch.zeros(n, dtype=torch.long, device=dev)
+    self.shape_offset = torch.zeros(n, *self.shape_bank.shape[2:], device=dev)
     self.mode_draws = torch.zeros(len(MODES), dtype=torch.long, device=dev)
 
   # ------------------------------------------------------------------ episodes
@@ -291,7 +335,7 @@ class StudentInputs:
     if self.forced_mode is not None:
       modes = torch.full((m,), self.forced_mode, dtype=torch.long, device=dev)
     else:
-      probs = torch.tensor(self.cfg.mode_probabilities, dtype=torch.float32, device=dev)
+      probs = torch.tensor(self.probabilities, dtype=torch.float32, device=dev)
       modes = torch.multinomial(probs, m, replacement=True, generator=gen)
     self.mode[ids] = modes
     self.mode_draws += torch.bincount(modes, minlength=len(MODES))
@@ -308,6 +352,8 @@ class StudentInputs:
         [_uniform((m, 3), OBJECT_NOISE["episode_pos"], gen, dev), _uniform((m, 3), OBJECT_NOISE["episode_rot"], gen, dev)],
         dim=-1,
       )
+      self.shape_group[ids] = torch.randint(self.shape_bank.shape[1], (m,), generator=gen, device=dev)
+      self.shape_offset[ids] = _uniform((m, *self.shape_offset.shape[1:]), self.cfg.shape_noise, gen, dev)
     self.deadline[ids] = self._draw_deadline(ids, t, clip_last)
     self.past_valid[ids] = False
     self.past_deadline[ids] = 0
@@ -558,35 +604,60 @@ class StudentInputs:
       obs[M.PAST_OBJECT] = pose9(hinv, torso_pos, lib.object_pos_w[pf], lib.object_quat_w[pf]) * past[..., None]
       obs[M.PAST_OBJECT_MASK] = past * keep_obj[:, None]
       obs[M.PAST_OBJECT_TIME] = plan_times[:, 1 : 1 + h] * past
+    if mcfg.object_goal_steps:
+      g = len(self.goal_frames)
+      gf = torch.minimum(t[:, None] + self.goal_frames, clip_last[:, None])
+      obs[M.OBJECT_GOAL] = pose9(hinv, torso_pos, lib.object_pos_w[gf], lib.object_quat_w[gf])
+      obs[M.OBJECT_GOAL_TIMES] = (self.goal_frames.float() * self.dt).expand(n, g).clone()
+      obs[M.OBJECT_GOAL_MASK] = (self.mode == OBJECT).float()[:, None].expand(n, g).clone()
     if mcfg.use_shape:
-      obs[M.SHAPE] = self.shape_points[self.cmd.world_variant]
+      obs[M.SHAPE] = self.shape_bank[self.cmd.world_variant, self.shape_group] + self.shape_offset
     return TensorDict(obs, batch_size=[n], device=dev)
 
 
 # ----------------------------------------------------------------- replay storage
 
 VARIANT = "variant"
+SHAPE_GROUP = "shape_group"
 
 
-def compact(td: TensorDict, candidates: torch.Tensor, variant: torch.Tensor) -> TensorDict:
+def compact(
+  td: TensorDict, candidates: torch.Tensor, variant: torch.Tensor, shape_group: torch.Tensor | None = None
+) -> TensorDict:
   """The replay's copy of an observation: the cartesian grid of the candidate bodies
-  only (the others are never visible) and the object variant instead of its points."""
+  only (the others are never visible) and the object variant and point set instead of
+  its points (their noise is drawn anew in ``expand``)."""
   out = {k: v for k, v in td.items() if k not in (M.CART, M.CART_MASK, M.SHAPE)}
   out[M.CART] = td[M.CART][:, :, candidates]
   out[M.CART_MASK] = td[M.CART_MASK][:, :, candidates]
   out[VARIANT] = variant
+  out[SHAPE_GROUP] = torch.zeros_like(variant) if shape_group is None else shape_group
   return TensorDict(out, batch_size=td.batch_size, device=td.device)
 
 
-def expand(td: TensorDict, candidates: torch.Tensor, num_bodies: int, shape_points: torch.Tensor | None) -> TensorDict:
-  """Inverse of ``compact``: zeros for the never-visible bodies, the variant's points."""
+def expand(
+  td: TensorDict,
+  candidates: torch.Tensor,
+  num_bodies: int,
+  shape_points: torch.Tensor | None,
+  shape_noise: float = 0.0,
+  generator: torch.Generator | None = None,
+) -> TensorDict:
+  """Inverse of ``compact``: zeros for the never-visible bodies, the variant's point set
+  (``shape_points`` a bank (variants, groups, points, 3) or one set per variant) with
+  fresh per-point uniform noise of ``shape_noise``."""
   b, k = td.batch_size[0], td[M.CART].shape[1]
-  out = {key: v for key, v in td.items() if key not in (M.CART, M.CART_MASK, VARIANT)}
+  out = {key: v for key, v in td.items() if key not in (M.CART, M.CART_MASK, VARIANT, SHAPE_GROUP)}
   cart = td[M.CART].new_zeros(b, k, num_bodies, 12)
   mask = td[M.CART_MASK].new_zeros(b, k, num_bodies, 3)
   cart[:, :, candidates] = td[M.CART]
   mask[:, :, candidates] = td[M.CART_MASK]
   out[M.CART], out[M.CART_MASK] = cart, mask
   if shape_points is not None:
-    out[M.SHAPE] = shape_points[td[VARIANT]]
+    bank = shape_points if shape_points.dim() == 4 else shape_points[:, None]
+    group = td[SHAPE_GROUP] if SHAPE_GROUP in td.keys() else torch.zeros_like(td[VARIANT])
+    points = bank[td[VARIANT], group]
+    if shape_noise > 0:
+      points = points + _uniform(points.shape, shape_noise, generator, points.device)
+    out[M.SHAPE] = points
   return TensorDict(out, batch_size=td.batch_size, device=td.device)

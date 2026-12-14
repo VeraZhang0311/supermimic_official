@@ -10,7 +10,8 @@ One iteration:
   2. ``updates_per_iteration`` AdamW steps on batches of ``batch_size``: half from
      this rollout, half from the replay ring (only the rollout the first time),
      mode-stratified by ``inputs.mode_probabilities``; each step accumulates ``minibatch_size``
-     chunks into one mean flow-matching loss, clips the gradient norm, steps.
+     chunks into one mean flow-matching loss, clips the gradient norm, steps. The object
+     point sets get fresh per-point noise (``inputs.shape_noise``) in every batch.
   3. The rollout joins the ring.
 
 The student's input normalizers record the collected observations until
@@ -34,10 +35,19 @@ from tensordict import TensorDict
 
 from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
 from supermimic.student import model as M
-from supermimic.student.condition import MODES, StudentInputs, StudentInputsCfg, compact, expand
+from supermimic.student.condition import (
+  MODES,
+  OBJECT_GOAL_FRAMES,
+  StudentInputs,
+  StudentInputsCfg,
+  compact,
+  expand,
+  mode_probabilities,
+  trained_modes,
+)
 from supermimic.student.episodes import EpisodeOutcomes
 from supermimic.student.replay import DaggerReplay
-from supermimic.student.shape import library_shape_points
+from supermimic.student.shape import library_shape_bank
 from supermimic.student.teacher import Teacher, TeacherCfg
 
 TRAINER_STATE = "trainer_state.pt"
@@ -72,6 +82,11 @@ def eval_dashboard(row: dict, name: str) -> dict[str, float]:
   return out
 
 
+def _model_cfg() -> M.StudentModelCfg:
+  """The current recipe: the released architecture plus the object goal tokens."""
+  return M.StudentModelCfg(object_goal_steps=len(OBJECT_GOAL_FRAMES))
+
+
 def _gpu_used_mib(device: str) -> float:
   if not torch.cuda.is_available() or not str(device).startswith("cuda"):
     return 0.0
@@ -84,7 +99,7 @@ class DaggerCfg:
   train_library: str = ""
   eval_library: str | None = None
   teacher: TeacherCfg = field(default_factory=TeacherCfg)
-  model: M.StudentModelCfg = field(default_factory=M.StudentModelCfg)
+  model: M.StudentModelCfg = field(default_factory=_model_cfg)
   inputs: StudentInputsCfg = field(default_factory=StudentInputsCfg)
 
   physics: str = "hw3"
@@ -120,6 +135,8 @@ class DaggerCfg:
   eval_interval: int = 1000
   eval_teacher: bool = True
   """Play the teacher once through the student's evaluation harness at the start."""
+  eval_modes: tuple[str, ...] = ()
+  """Modes the evaluation plays (names of ``MODES``); empty: the trained ones."""
   log_dir: str | None = None
   run_name: str | None = None
   wandb_project: str = "supermimic_hoi_dagger"
@@ -164,16 +181,20 @@ class DaggerRunner:
     self.env.reset()
 
     self.teacher = Teacher(self.env, cfg.teacher, device)
-    self.shape_points = library_shape_points(cfg.train_library, cfg.model.object_points).to(device)
+    self.modes = trained_modes(cfg.inputs)
+    self.eval_modes = [MODES.index(m) for m in cfg.eval_modes] if cfg.eval_modes else self.modes
+    groups = cfg.inputs.shape_groups if cfg.inputs.noise else 1
+    # (variants, groups, points, 3); group 0 is the deterministic set the evaluation uses.
+    self.shape_bank = library_shape_bank(cfg.train_library, cfg.model.object_points, groups).to(device)
     self.student = M.FlowStudent(cfg.model).to(device)
-    self.inputs = StudentInputs(self.raw, cfg.inputs, cfg.model, self.shape_points, seed=cfg.seed)
+    self.inputs = StudentInputs(self.raw, cfg.inputs, cfg.model, self.shape_bank, seed=cfg.seed)
     self.candidates = self.inputs.candidates
     self.optimizer = torch.optim.AdamW(
       self.student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, eps=1e-8
     )
     warm = max(1, cfg.lr_warmup_updates)
     self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lambda u: min(1.0, (u + 1) / warm))
-    self.replay = DaggerReplay(cfg.replay_capacity, cfg.inputs.mode_probabilities, cfg.replay_device)
+    self.replay = DaggerReplay(cfg.replay_capacity, mode_probabilities(cfg.inputs), cfg.replay_device)
     self.sampler: ReturnSampler | None = None
     if cfg.sampling == "return":
       max_step_reward = self.raw.step_dt * sum(t.weight for t in env_cfg.rewards.values() if t.weight > 0)
@@ -187,16 +208,21 @@ class DaggerRunner:
       from supermimic.student.evaluate import StudentEvaluator
 
       self.evaluator = StudentEvaluator(
-        self.teacher, cfg.train_library, cfg.eval_library, cfg.inputs, self.shape_points,
+        self.teacher, cfg.train_library, cfg.eval_library, cfg.inputs, self.shape_bank,
         physics=cfg.physics, action_contract=cfg.action_contract, device=device,
       )  # fmt: skip
     self.gen = torch.Generator(device=device).manual_seed(cfg.seed + 1)
+    self.shape_gen = torch.Generator(device=device).manual_seed(cfg.seed + 2)  # update-time point noise
     self.teacher_exec = torch.ones(cfg.num_envs, dtype=torch.bool, device=device)
     self.iteration, self.updates = 0, 0
     self.outcomes = EpisodeOutcomes(MODES, self.raw.step_dt, cfg.outcome_window, device)
     self._stop = False
     n_params = sum(p.numel() for p in self.student.parameters())
-    print(f"[INFO] student: {n_params / 1e6:.1f} M parameters, {cfg.num_envs} worlds, teacher {cfg.teacher.checkpoint}")
+    print(
+      f"[INFO] student: {n_params / 1e6:.1f} M parameters, {cfg.num_envs} worlds, modes "
+      f"{'/'.join(MODES[m] for m in self.modes)}, {self.shape_bank.shape[1]} point sets per object, "
+      f"teacher {cfg.teacher.checkpoint}"
+    )
 
   # ----------------------------------------------------------------- schedule
 
@@ -214,7 +240,8 @@ class DaggerRunner:
     record = self.iteration < cfg.norm_freeze_iteration
     beta = self.beta(self.iteration)
     obs = env.get_observations()
-    rows, stats = [], {"act_err": torch.zeros(3, device=self.device), "act_n": torch.zeros(3, device=self.device)}
+    m = len(MODES)
+    rows, stats = [], {"act_err": torch.zeros(m, device=self.device), "act_n": torch.zeros(m, device=self.device)}
     reward_sum = torch.zeros((), device=self.device)
     self.student.eval()
     for _ in range(cfg.steps_per_iteration):
@@ -230,7 +257,7 @@ class DaggerRunner:
       stats["act_err"].index_add_(0, mode, err)
       stats["act_n"].index_add_(0, mode, torch.ones_like(err))
       executed = torch.where(self.teacher_exec[:, None], label, action)
-      row = compact(td, self.candidates, self.cmd.world_variant)
+      row = compact(td, self.candidates, self.cmd.world_variant, self.inputs.shape_group)
       row[M.EXPERT_ACTION] = label
       rows.append(row)
       frames = self.cmd.time_steps.clone()
@@ -261,8 +288,8 @@ class DaggerRunner:
       "mean_HOI_reward": float(reward_sum) / (cfg.steps_per_iteration * n) / scale,
     }
     err = stats["act_err"] / stats["act_n"].clamp(min=1)
-    for i, name in enumerate(MODES):
-      out[f"action_mse/{name}"] = float(err[i])
+    for i in self.modes:
+      out[f"action_mse/{MODES[i]}"] = float(err[i])
     return rollout, out
 
   # ------------------------------------------------------------------- update
@@ -278,7 +305,10 @@ class DaggerRunner:
       loss_sum, x0_sum = 0.0, 0.0
       for lo in range(0, total, cfg.minibatch_size):
         part = batch[lo : lo + cfg.minibatch_size]
-        td = expand(part, self.candidates, cfg.model.num_bodies, self.shape_points if cfg.model.use_shape else None)
+        td = expand(
+          part, self.candidates, cfg.model.num_bodies, self.shape_bank if cfg.model.use_shape else None,
+          cfg.inputs.shape_noise if cfg.inputs.noise else 0.0, self.shape_gen,
+        )  # fmt: skip
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cfg.bf16 and self.device.startswith("cuda")):
           loss, info = self.student.loss(td, part[M.EXPERT_ACTION].float())
         (loss * (len(part) / total)).backward()
@@ -294,9 +324,9 @@ class DaggerRunner:
       logs["loss"] += loss_sum / total / cfg.updates_per_iteration
       logs["x0_err"] += x0_sum / total / cfg.updates_per_iteration
       logs["grad_norm"] += float(norm) / cfg.updates_per_iteration
-    counts = torch.bincount(batch[M.MODE].long(), minlength=3).float()
-    for i, name in enumerate(MODES):
-      logs[f"batch_share/{name}"] = float(counts[i] / counts.sum())
+    counts = torch.bincount(batch[M.MODE].long(), minlength=len(MODES)).float()
+    for i in self.modes:
+      logs[f"batch_share/{MODES[i]}"] = float(counts[i] / counts.sum())
     logs["lr"] = self.scheduler.get_last_lr()[0]
     return logs
 
@@ -338,6 +368,11 @@ class DaggerRunner:
     beta = self.beta(self.iteration)
     self.teacher_exec = torch.rand(self.cfg.num_envs, generator=self.gen, device=self.device) < beta
 
+  def _mode_metrics(self) -> dict[str, float]:
+    """``EpisodeOutcomes.metrics`` of the trained modes only."""
+    skip = tuple(f"{prefix}{MODES[m]}/" for m in range(len(MODES)) if m not in self.modes for prefix in ("mode/", "fail_"))
+    return {k: v for k, v in self.outcomes.metrics().items() if not k.startswith(skip)}
+
   def _request_stop(self, signum, frame) -> None:
     del signum, frame
     self._stop = True
@@ -348,7 +383,8 @@ class DaggerRunner:
     from supermimic.student.evaluate import summary
 
     row = {}
-    for mode, name in enumerate(MODES):
+    for mode in self.eval_modes:
+      name = MODES[mode]
       t0 = time.time()
       result = self.evaluator.run_student(self.student, mode)
       row.update(result)
@@ -416,7 +452,7 @@ class DaggerRunner:
           "train/mean_HOI_reward": mean["mean_HOI_reward"],
           "system/iteration_s": mean["time/collect_s"] + mean["time/update_s"],
           "system/GPU_MiB": _gpu_used_mib(self.device),
-          **self.outcomes.metrics(),
+          **self._mode_metrics(),
         }
         detail = {f"Train/{k}": v for k, v in mean.items()}
         detail["Train/replay"] = self.replay.count
@@ -425,12 +461,14 @@ class DaggerRunner:
         detail.update(self.cmd.log_stats() if hasattr(self.cmd, "log_stats") else {})
         wandb.log(dash, step=self.iteration)
         record({"kind": "train", **dash, **detail})
-        per_mode = "/".join(f"{mean[f'action_mse/{m}']:.3f}" for m in MODES)
-        success = "/".join(f"{dash.get(f'mode/{m}/success_rate', float('nan')):.2f}" for m in MODES)
+        names = [MODES[m] for m in self.modes]
+        tag = "/".join(n[0] for n in names)
+        per_mode = "/".join(f"{mean[f'action_mse/{n}']:.3f}" for n in names)
+        success = "/".join(f"{dash.get(f'mode/{n}/success_rate', float('nan')):.2f}" for n in names)
         print(
           f"[TRAIN] it {self.iteration} upd {self.updates} loss {mean['loss']:.4f} "
-          f"act_mse {mean['action_teacher_MSE']:.3f} (d/v/p {per_mode}) reward {mean['mean_HOI_reward']:.3f} "
-          f"success d/v/p {success} beta {mean['beta']:.2f} {samples_per_s:.0f} samples/s",
+          f"act_mse {mean['action_teacher_MSE']:.3f} ({tag} {per_mode}) reward {mean['mean_HOI_reward']:.3f} "
+          f"success {tag} {success} beta {mean['beta']:.2f} {samples_per_s:.0f} samples/s",
           flush=True,
         )
         window.clear()
@@ -438,7 +476,7 @@ class DaggerRunner:
 
       if self.evaluator is not None and self.iteration % cfg.eval_interval == 0:
         row = self.evaluate()
-        dash = {k: v for name in MODES for k, v in eval_dashboard(row, name).items()}
+        dash = {k: v for m in self.eval_modes for k, v in eval_dashboard(row, MODES[m]).items()}
         wandb.log(dash, step=self.iteration)
         record({"kind": "eval", "train/iteration": self.iteration, **dash})
         eval_dir = log_dir / EVAL_CHECKPOINTS / f"iter_{self.iteration:06d}"

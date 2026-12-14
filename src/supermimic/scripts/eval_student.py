@@ -50,7 +50,7 @@ def main() -> None:
   ap.add_argument("--teacher", required=True, help="teacher checkpoint directory")
   ap.add_argument("--repeats", type=int, default=8)
   ap.add_argument("--teacher-repeats", type=int, default=0)
-  ap.add_argument("--modes", default="dense,vr3pt,planner")
+  ap.add_argument("--modes", default="vr3pt,planner,object", help="e.g. dense,vr3pt,planner for the 27k student")
   ap.add_argument("--num-envs", type=int, default=128, help="training-env worlds (only for the teacher's context)")
   ap.add_argument("--out", required=True)
   ap.add_argument("--gate-max-holds", type=int, help="gate the planner's keyframes (0: only measure)")

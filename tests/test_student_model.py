@@ -47,6 +47,12 @@ def batch(cfg: M.StudentModelCfg, b: int = 6, seed: int = 0) -> TensorDict:
   td[M.KEYFRAME_OBJECT_MASK][2] = 1.0
   if h:
     td[M.PAST_OBJECT_MASK][2, 0] = 1.0
+  if cfg.object_goal_steps:
+    ng = cfg.object_goal_steps
+    td[M.OBJECT_GOAL] = r(b, ng, 9)
+    td[M.OBJECT_GOAL_TIMES] = torch.linspace(0.02, 3.0, ng).expand(b, ng).clone()
+    td[M.OBJECT_GOAL_MASK] = torch.zeros(b, ng)
+    td[M.OBJECT_GOAL_MASK][3] = 1.0  # world 3 object mode
   return TensorDict(td, batch_size=[b])
 
 
@@ -161,3 +167,36 @@ def test_arm_d_has_no_shape_token():
   td = td.exclude(M.PAST_OBJECT, M.PAST_OBJECT_MASK, M.PAST_OBJECT_TIME)
   assert model.act(td).shape == (6, cfg.action_dim)
   assert not hasattr(model, "object_point_mlp")
+
+
+def test_object_goal_tokens():
+  """Object mode: hidden goal tokens carry nothing, visible ones (poses and their
+  times) change the feature of their world only, and every parameter trains."""
+  cfg = small_cfg(object_goal_steps=10)
+  model = init_model(cfg).eval()
+  assert model.object_type_embeddings.shape[0] == 4
+  assert {M.OBJECT_GOAL, M.OBJECT_GOAL_TIMES, M.OBJECT_GOAL_MASK} <= set(model.in_keys)
+  td = batch(cfg)
+  ref = model.encode_cond(td)
+  other = td.clone()
+  hidden = ~other[M.OBJECT_GOAL_MASK].bool()
+  other[M.OBJECT_GOAL] = torch.where(hidden[..., None], torch.randn(6, 10, 9), other[M.OBJECT_GOAL])
+  other[M.OBJECT_GOAL_TIMES] = torch.where(hidden, torch.rand(6, 10), other[M.OBJECT_GOAL_TIMES])
+  torch.testing.assert_close(model.encode_cond(other), ref, rtol=1e-5, atol=1e-5)
+  for key in (M.OBJECT_GOAL, M.OBJECT_GOAL_TIMES):
+    other = td.clone()
+    other[key] = other[key] + 0.5
+    changed = (model.encode_cond(other) - ref).abs().amax(-1) > 1e-6
+    assert changed.tolist() == [False, False, False, True, False, False], key
+  model.train()
+  loss, _ = model.loss(td, torch.randn(6, cfg.action_dim))
+  loss.backward()
+  assert model.object_type_embeddings.grad[3].abs().sum() > 0
+  assert M.OBJECT_GOAL_MASK in cfg.condition_mask_keys
+
+
+def test_three_mode_students_have_no_goal_tokens():
+  cfg = small_cfg()
+  model = init_model(cfg)
+  assert cfg.object_goal_steps == 0 and model.object_type_embeddings.shape[0] == 3
+  assert M.OBJECT_GOAL not in model.in_keys

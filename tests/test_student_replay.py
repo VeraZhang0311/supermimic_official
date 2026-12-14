@@ -43,3 +43,10 @@ def test_ring_overwrites_the_oldest():
   assert replay.count == 50 and replay.cursor == 10 and replay.total_inserted == 60
   stored = set(replay.values["x"].flatten().long().tolist())
   assert stored == set(range(10, 30)) | set(range(100, 130))
+
+
+def test_a_zero_probability_mode_is_never_drawn():
+  gen = torch.Generator().manual_seed(0)
+  modes = torch.arange(400) % 4
+  ids = stratified_draw(modes, 100, torch.tensor([0.0, 0.2, 0.4, 0.4]), gen)
+  assert torch.bincount(modes[ids], minlength=4).tolist() == [0, 20, 40, 40]

@@ -70,7 +70,7 @@ class StudentEvaluator(HoiEvaluator):
   def run_student(
     self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None, noise_scale: float = 0.0
   ) -> dict:
-    """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner), the planner's
+    """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner, 3 object), the planner's
     keyframes gated on completion when ``gate`` is given, each action sampled from
     ``noise_scale`` x N(0, I) flow init noise (0: the deterministic recipe)."""
     import wandb
