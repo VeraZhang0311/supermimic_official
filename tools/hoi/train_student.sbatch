@@ -36,6 +36,10 @@ EVAL_LIB=${EVAL_LIB:-$D/simref_eval_20261127_02}
 cd "${SLURM_SUBMIT_DIR:?submit from the code checkout}"
 export PYTHONUNBUFFERED=1 PYTHONPATH=$PWD/src:$PWD
 export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$P/.inductor_cache}
+# Temporary files (triton writes its kernels there) on project storage: some nodes' /tmp is full.
+export TMPDIR=$P/.tmp/$SLURM_JOB_ID-${SLURM_RESTART_COUNT:-0}
+mkdir -p "$TMPDIR"
+trap 'rm -rf "$TMPDIR"' EXIT
 DRV=$(grep -oE '[0-9]{3}\.[0-9.]+' /proc/driver/nvidia/version | head -1)
 if [ "${DRV%%.*}" -ge 580 ]; then PY=$VENV_ROOT/.venv/bin/python
 else PY=$VENV_ROOT/.venv-cu12/bin/python; export WARP_CACHE_PATH=$P/.warp_cache-cu12; fi
