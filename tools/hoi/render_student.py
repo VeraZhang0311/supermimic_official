@@ -1,5 +1,5 @@
 """Replay the student's protected evaluation in every mode and render chosen clips with
-the modes side by side (dense | vr3pt | planner) into one video.
+the modes side by side (e.g. vr3pt | planner | object) into one video.
 
 ``rollout`` (cluster, GPU) loads a saved ``student.pt`` and plays every held-out clip
 once per mode exactly as the in-training evaluation does
@@ -7,8 +7,9 @@ once per mode exactly as the in-training evaluation does
 random flow init noise instead of zero). Per mode it saves every world's simulated and
 reference state, the per-frame errors and the per-clip verdicts, the VR points (head
 and both hands) of the reference and of the robot, and the planner's keyframes
-(current and past: pelvis pose, hands, feet, object pose), plus the scene model
-(``scene.mjb``).
+(current and past: pelvis pose, hands, feet, object pose) and the object goals the next
+observation reads (the reference object pose at each ``object_goal_frames`` offset),
+plus the scene model (``scene.mjb``).
 
 ``bundle`` (where ``scene.mjb`` loads) picks ``--per-type`` clips per object type by one
 mode's verdicts (``--select``, default dense): ``--passes`` passing, the rest failing
@@ -26,8 +27,10 @@ the reference as a translucent blue ghost (its hands red while the reference lab
 contact). The vr3pt panel adds the reference paths of the head and both hands over a
 ``--vr-window`` (1 s): the last 0.5 s faint, the next 0.5 s bright, the seven target slots
 as dots, the robot's own points white. The planner panel adds the keyframes in yellow
-(pelvis with heading, hands, feet, the object pose; past keyframes faint). It
-writes one mp4 per clip and concatenates them after a title card into ``all.mp4``.
+(pelvis with heading, hands, feet, the object pose; past keyframes faint). The object
+panel adds the object goals in yellow: the path of their origins with a dot per offset,
+and the object itself at each goal, fading with the time ahead (a goal within 3 cm and
+5 degrees of the last one drawn is not drawn again). It writes one mp4 per clip and concatenates them after a title card into ``all.mp4``.
 ``--objects`` holds each type's unscaled OMOMO mesh (``hoi_share/.../objects``); the
 HOI-Retarget variants are scaled by 0.83, checked against the library's own geometry.
 
@@ -53,7 +56,7 @@ import render_eval as R  # noqa: E402
 
 FRAME_KEYS = (
   "qpos", "ref_qpos", "ref_hand_contact", "vr_ref", "vr_sim",
-  "kf_body", "kf_pelvis_quat", "kf_object", "kf_valid", "kf_remaining_s",
+  "kf_body", "kf_pelvis_quat", "kf_object", "kf_valid", "kf_remaining_s", "goal_object",
 )  # fmt: skip
 ERRORS = (
   "body_err_m", "left_hand_err_m", "right_hand_err_m", "object_pos_err_m",
@@ -134,6 +137,12 @@ def rollout(args) -> None:
       f["kf_object"].append(torch.cat([lib.object_pos_w[frames], lib.object_quat_w[frames]], dim=-1))
       f["kf_valid"].append(torch.cat([torch.ones_like(inp.past_valid[:, :1]), inp.past_valid], dim=1))
       f["kf_remaining_s"].append((inp.deadline - t).clamp(min=0).float() * inp.dt)
+      # Object goals the next observation reads (frame scored - 1 + offset, held at the clip's end).
+      ends = motion.motion_ends
+      now = t - 1
+      last = ends[torch.searchsorted(ends, now, right=True).clamp(max=ends.numel() - 1)] - 1
+      gf = torch.minimum(now[:, None] + inp.goal_frames, last[:, None])
+      f["goal_object"].append(torch.cat([lib.object_pos_w[gf], lib.object_quat_w[gf]], dim=-1))
       self.recorded = rec
 
   device = setup_device(None)
@@ -146,7 +155,7 @@ def rollout(args) -> None:
   )  # fmt: skip
   runner = DaggerRunner(cfg, device)
   ev = Recording(
-    runner.teacher, cfg.train_library, args.eval_lib, cfg.inputs, runner.shape_points,
+    runner.teacher, cfg.train_library, args.eval_lib, cfg.inputs, runner.shape_bank,
     physics=cfg.physics, action_contract=cfg.action_contract, device=device,
   )  # fmt: skip
   student = load_student(args.student, device)
@@ -205,6 +214,7 @@ def rollout(args) -> None:
     "vr_points": [inp.body_names[i] for i in (inp.head, *inp.hands)],
     "kf_bodies": [inp.body_names[i] for i in ev.kf_index],
     "feet": list(FOOT_BODIES),
+    "goal_offsets_s": [float(g) * ev.dt for g in inp.goal_frames.tolist()],
     "modes": report,
     "gate": None if gate is None else vars(gate),
     "init_noise_scale": args.init_noise_scale,
@@ -306,6 +316,8 @@ def bundle(args) -> None:
       rec[f"{m}/valid"] = v
       for k in (*ERRORS, "vr_sim", "kf_body", "kf_pelvis_quat", "kf_object", "kf_valid", "kf_remaining_s", "ref_time_s"):
         rec[f"{m}/{k}"] = z[f"{m}/{k}"][rows, c]
+      if m == "object" and f"{m}/goal_object" in z:
+        rec[f"{m}/goal_object"] = z[f"{m}/goal_object"][rows, c]
     dataset = base["clip"].split(":")[0]
     variant = f"{base['type']}_{dataset}"
     if variant not in variants:
@@ -325,6 +337,7 @@ def bundle(args) -> None:
       "verdicts": {m: {k: clips[m][c].get(k) for k in VERDICT_KEYS} for m in modes},
     })  # fmt: skip
   meta = {k: ev[k] for k in ("student", "iteration", "teacher", "eval_lib", "slots", "vr_points", "kf_bodies")}
+  meta["goal_offsets_s"] = ev.get("goal_offsets_s", [])
   meta |= {
     "label": args.label, "select": args.select, "modes": modes, "objects": objects, "clips": index, "note": args.note,
     "fails": args.fails, "init_noise_scale": ev.get("init_noise_scale", 0.0),
@@ -343,10 +356,13 @@ GHOST_RGBA = (0.30, 0.62, 1.0, 0.32)  # the reference
 VR_RGB = ((1.0, 0.84, 0.25), (1.0, 0.42, 0.82), (0.38, 0.95, 0.56))  # head, left hand, right hand
 VR_NAMES = ("yellow head", "pink L hand", "green R hand")
 KF_RGB = (1.0, 0.84, 0.25)
+GOAL_ALPHA = (0.38, 0.08)  # object goal ghosts: the nearest offset, the farthest
+GOAL_SKIP = (0.03, 5.0)  # m, deg: a goal this close to the last one drawn is not drawn again
+HIDDEN = (0, 0, -50, 1, 0, 0, 0)
 X264 = ("libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p")
 MODE_TITLE = {
   "dense": "DENSE", "vr3pt": "VR 3-POINT", "planner": "PLANNER", "planner_nohold": "PLANNER, NO HOLD",
-  "planner_hold": "PLANNER + HOLD",
+  "planner_hold": "PLANNER + HOLD", "object": "OBJECT GOAL",
 }  # fmt: skip
 
 
@@ -474,6 +490,30 @@ def _draw_keyframes(scene, z, i, mode: str = "planner") -> None:
     _sphere(scene, obj[k, :3], 0.03 * r, (*KF_RGB, a))
 
 
+def _goal_ghosts(goals: np.ndarray) -> list[tuple[int, float]]:
+  """Which object goals ``(G, 7)`` (nearest first) get a ghost, and its alpha: each goal
+  fades with its offset; one within ``GOAL_SKIP`` of the last ghost drawn is skipped."""
+  alphas = np.linspace(*GOAL_ALPHA, len(goals))
+  shown, last = [], None
+  for k, g in enumerate(goals):
+    if last is not None:
+      dq = abs(float(np.dot(g[3:], last[3:])))
+      if np.linalg.norm(g[:3] - last[:3]) < GOAL_SKIP[0] and 2 * np.degrees(np.arccos(min(1.0, dq))) < GOAL_SKIP[1]:
+        continue
+    shown.append((k, float(alphas[k])))
+    last = g
+  return shown
+
+
+def _draw_goals(scene, goals: np.ndarray) -> None:
+  """The object goals' origins: a path through them and a dot per offset, fading."""
+  alphas = np.linspace(1.0, 0.35, len(goals))
+  for k in range(len(goals) - 1):
+    _segment(scene, goals[k, :3], goals[k + 1, :3], 0.007, (*KF_RGB, float(alphas[k + 1])))
+  for k, g in enumerate(goals):
+    _sphere(scene, g[:3], 0.026 if k == 0 else 0.02, (*KF_RGB, float(alphas[k])))
+
+
 def _fit(draw, text, fonts, sizes, room):
   return next((s for s in sizes if draw.textlength(text, font=fonts[s]) <= room), sizes[-1])
 
@@ -491,9 +531,11 @@ def render_clip(
   window = _vr_split(vr_window, slots, dt)
   planners = [m for m in modes if _planner(m)]
   kf_n = z[f"{planners[0]}/kf_valid"].shape[1] if planners else 0
+  goal_n = z["object/goal_object"].shape[1] if "object/goal_object" in z else 0
+  ghost_n = max(kf_n, goal_n)
   canvas = _canvas(modes)
   info = meta["objects"][clip["variant"]]
-  model = R.build_scene(urdf, objects / f"{clip['type']}.obj", PW, PH, _object_scale(objects, info), kf_n, simplify)
+  model = R.build_scene(urdf, objects / f"{clip['type']}.obj", PW, PH, _object_scale(objects, info), ghost_n, simplify)
   data = mujoco.MjData(model)
 
   def jadr(name: str) -> int:
@@ -502,8 +544,8 @@ def render_clip(
   joints = {side: [jadr(f"{side}/{j}") for j in z["joint_names"]] for side in ("sim", "ref")}
   roots = {side: jadr(f"{side}/root") for side in ("sim", "ref")}
   objs = {side: jadr(f"{side}/object_root") for side in ("sim", "ref")}
-  kf_adr = [jadr(f"kf{k}/object_root") for k in range(kf_n)]
-  kf_geoms = [np.nonzero(model.geom_bodyid == model.body(f"kf{k}/object").id)[0] for k in range(kf_n)]
+  kf_adr = [jadr(f"kf{k}/object_root") for k in range(ghost_n)]
+  kf_geoms = [np.nonzero(model.geom_bodyid == model.body(f"kf{k}/object").id)[0] for k in range(ghost_n)]
   check = {side: [model.body(f"{side}/{b}").id for b in z["body_names"]] for side in ("sim", "ref")}
   ref_geoms = np.nonzero(model.geom_group == 2)[0]
   hand_geoms = [
@@ -517,7 +559,8 @@ def render_clip(
   for m in modes:
     opt = mujoco.MjvOption()
     opt.geomgroup[:] = 0
-    opt.geomgroup[[0, 3, *([2] if m in ref_overlay else []), *([4] if _planner(m) else [])]] = 1
+    ghosts = _planner(m) or (m == "object" and goal_n > 0)
+    opt.geomgroup[[0, 3, *([2] if m in ref_overlay else []), *([4] if ghosts else [])]] = 1
     options[m] = opt
   renderer = mujoco.Renderer(model, height=PH, width=PW, max_geom=8000)
   fonts = R._fonts()
@@ -554,10 +597,16 @@ def render_clip(
           data.qpos[joints[side]] = z[f"{prefix}joint_pos"][i]
           data.qpos[objs[side] : objs[side] + 3] = z[f"{prefix}object_pos"][i]
           data.qpos[objs[side] + 3 : objs[side] + 7] = z[f"{prefix}object_quat"][i]
+        ghost = {}  # ghost slot: (pose, alpha)
+        if _planner(m):
+          ghost = {k: (z[f"{m}/kf_object"][i, k], 0.42 if k == 0 else 0.16) for k in range(kf_n) if z[f"{m}/kf_valid"][i, k]}
+        elif m == "object" and goal_n:
+          goals = z["object/goal_object"][i]
+          ghost = {k: (goals[k], a) for k, a in _goal_ghosts(goals)}
         for k, adr in enumerate(kf_adr):
-          shown = _planner(m) and bool(z[f"{m}/kf_valid"][i, k])
-          data.qpos[adr : adr + 7] = z[f"{m}/kf_object"][i, k] if shown else (0, 0, -50, 1, 0, 0, 0)
-          model.geom_rgba[kf_geoms[k]] = (*KF_RGB, 0.42 if k == 0 else 0.16)
+          pose, alpha = ghost.get(k, (HIDDEN, 0.0))
+          data.qpos[adr : adr + 7] = pose
+          model.geom_rgba[kf_geoms[k]] = (*KF_RGB, alpha)
         mujoco.mj_kinematics(model, data)
         fk_err = max(
           fk_err,
@@ -574,6 +623,8 @@ def render_clip(
           _draw_vr(renderer.scene, z, i, slots, window)
         if _planner(m):
           _draw_keyframes(renderer.scene, z, i, m)
+        if m == "object" and goal_n:
+          _draw_goals(renderer.scene, z["object/goal_object"][i])
         frame.paste(Image.fromarray(renderer.render()), (col * PW, TOP + TITLE_H))
       draw = ImageDraw.Draw(frame)
       t = float(z["ref_time_s"][i])
@@ -613,6 +664,10 @@ def render_clip(
                     f"{float(z[f'{m}/ref_time_s'][i]):.2f} s   |   held {int(holds_so_far[m][i])}x so far")  # fmt: skip
         elif _planner(m):
           legend = f"yellow = keyframe in {float(z[f'{m}/kf_remaining_s'][i]):.2f} s, faint = past keyframes"
+        elif m == "object" and goal_n:
+          offs = meta.get("goal_offsets_s") or []
+          span = f" {offs[0]:g}-{offs[-1]:g} s ahead" if offs else ""
+          legend = f"yellow = object goals{span} (fading with time); no robot reference"
         elif m in ref_overlay:
           legend = "blue = reference   |   red hands = reference in contact"
         else:
@@ -688,6 +743,10 @@ def title_card(
                   f"{ahead * dt:.1f} s bright), dots = the 7 target slots, white = robot", 18, R.DIM))  # fmt: skip
   if any(_planner(m) for m in modes):
     lines.append(("planner: yellow = current keyframe (pelvis + heading, hands, feet, object), faint = past keyframes", 18, R.DIM))
+  if "object" in modes:
+    offs = ", ".join(f"{o:g}" for o in meta.get("goal_offsets_s") or [])
+    lines.append((f"object goal: no robot reference; yellow = the reference object pose {offs} s ahead "
+                  "(path + dots, ghosts fading with time)", 18, R.DIM))  # fmt: skip
   lines.append((f"student {meta['student']}", 14, R.DIM))
   y = 150
   for text, size, color in lines:
@@ -760,7 +819,7 @@ def main() -> None:
   r.add_argument("--train-lib", required=True, help="the training library (the teacher's context env)")
   r.add_argument("--eval-lib", required=True)
   r.add_argument("--teacher", help="teacher checkpoint directory (default: the one student.pt names)")
-  r.add_argument("--modes", default="dense,vr3pt,planner")
+  r.add_argument("--modes", default="vr3pt,planner,object", help="e.g. dense,vr3pt,planner for the 27k student")
   r.add_argument("--num-envs", type=int, default=128, help="training-env worlds (only for the teacher's context)")
   r.add_argument("--out", required=True)
   r.add_argument("--init-noise-scale", type=float, default=0.0, help="flow init noise x N(0, I); 0 = deterministic")
