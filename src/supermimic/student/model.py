@@ -24,6 +24,30 @@ current proprio token):
               ``object_goal_steps`` the object goal trajectory (object mode): one
               pose9 token per future offset, a fourth object type embedding
 
+With ``object_repr = "points"`` the object enters as surface points in the current
+torso heading frame instead of poses (the contact student). The observation is the
+same (body-frame point set with normals, pose9 history and goals); the network moves
+the points itself, x = R p + t with (R, t) a pose9 in the torso heading frame:
+
+  patches     ``object_patches`` tokens: the first points of the FPS set are the
+              patch centres, each with its ``patch_neighbors`` nearest points (offsets
+              from the centre and normals, a small PointNet) and the centre's own
+              position and normal; replaces the PointNet shape token
+  keypoints   the first ``object_keypoints`` points of the set, moved by every object
+              pose the old tokens carried (sensed history, planner keyframes, goals):
+              one token per pose from a shared set encoder over the keypoints'
+              positions and their offsets from the current ones
+  hints       with ``contact_limbs`` one token per limb (left hand, right hand, left
+              foot, right foot): the hinted surface point (index into the set, moved
+              like the patches) and its normal, a limb embedding, the onset time bin
+              and the hint's age; a limb without a hint is padded out
+
+Nothing in the tokens refers to the object's body frame, so relabelling it (p -> Q^T p,
+R -> R Q) leaves the network's output unchanged. The contact proposer reads the
+current proprio token of a hint-free pass: per limb the onset time bin or none
+(``contact_bins`` + 1 classes) and a pointer over the surface points (queries against
+keys of each point's position, normal and its patch's encoder output).
+
 Every condition token carries a sinusoidal embedding of its time offset
 (seconds x ``cond_time_scale``). Two v5 token families that the HOI modes
 always pad out (the max-coordinate dense payload and the joint grid) are not
@@ -65,10 +89,20 @@ OBJECT_GOAL = "object_goal"  # [B, G, 9] reference object pose ahead (object mod
 OBJECT_GOAL_TIMES = "object_goal_times"  # [B, G] seconds ahead
 OBJECT_GOAL_MASK = "object_goal_mask"  # [B, G]
 MODE = "mode"  # [B] 0 dense, 1 vr3pt, 2 planner, 3 object (bookkeeping only)
+HINT_POINT = "hint_point"  # [B, L] long, index into the object's surface points
+HINT_BIN = "hint_bin"  # [B, L] long, onset time bin (CONTACT_BIN_EDGES)
+HINT_AGE = "hint_age"  # [B, L] seconds since the hint was decided
+HINT_MASK = "hint_mask"  # [B, L]
+LABEL_BIN = "contact_label_bin"  # [B, L] long, the onset bin now; contact_bins = none ahead
+LABEL_POINT = "contact_label_point"  # [B, L, 3] where that contact is, object body frame
 INIT_NOISE = "init_noise"  # [B, action_dim] optional sampler start
 EXPERT_ACTION = "expert_action"  # [B, action_dim] teacher label (replay only)
 
 BLOCK_WIDTHS = (3, 6, 3)  # pos, rot6d, vel
+LIMBS = ("left_hand", "right_hand", "left_foot", "right_foot")
+CONTACT_BIN_EDGES = (0.0, 0.25, 0.5, 1.0, 1.5)
+"""Onset time bins (seconds ahead): 0 in contact now, then (0, 0.25], (0.25, 0.5],
+(0.5, 1], (1, 1.5]; later or never is the extra class "none"."""
 
 
 @dataclass
@@ -94,6 +128,21 @@ class StudentModelCfg:
   object_goal_steps: int = 0
   """Object goal trajectory tokens (object mode); 0 = none, the three-mode students
   (``DaggerCfg`` turns them on)."""
+  object_repr: str = "pose"
+  """"pose": pose9 tokens and one PointNet token of the body-frame points (every student
+  up to objgoal); "points": the object as surface points in the torso heading frame
+  (module doc; the point sets then carry normals)."""
+  object_patches: int = 32
+  patch_neighbors: int = 8
+  object_keypoints: int = 8
+  contact_limbs: int = 0
+  """Contact hint tokens and the proposer (points only): 4 = ``LIMBS``; 0 = none."""
+  contact_bins: int = len(CONTACT_BIN_EDGES)
+  proposer_weight: float = 0.1
+  """Weight of the proposer's loss (on the hint-free object-mode samples)."""
+  pointer_sigma: float = 0.03
+  """Width (m) of the Gaussian soft target of the pointer around the labelled point."""
+  pointer_dim: int = 128
 
   d_model: int = 512
   encoder_num_layers: int = 4
@@ -105,6 +154,15 @@ class StudentModelCfg:
   num_denoise_steps: int = 6
   init_noise_scale: float = 1.0
   obs_clamp: float = 5.0
+
+  @property
+  def points(self) -> bool:
+    return self.object_repr == "points"
+
+  @property
+  def point_dim(self) -> int:
+    """Columns per surface point: position, plus the normal in points mode."""
+    return 6 if self.points else 3
 
   train_condition_dropout: float = 0.05
   time_logit_mean: float = -0.4
@@ -186,13 +244,54 @@ def _mlp(width_in: int, d: int) -> nn.Sequential:
   return nn.Sequential(nn.Linear(width_in, 128), nn.SiLU(), nn.Linear(128, d))
 
 
+def rot6_matrix(r6: torch.Tensor) -> torch.Tensor:
+  """``rot6`` (rotated x and z axes) -> rotation matrix (..., 3, 3), Gram-Schmidt from x."""
+  x = nn.functional.normalize(r6[..., :3], dim=-1, eps=1e-6)
+  z = r6[..., 3:6]
+  z = nn.functional.normalize(z - (z * x).sum(-1, keepdim=True) * x, dim=-1, eps=1e-6)
+  return torch.stack([x, torch.cross(z, x, dim=-1), z], dim=-1)
+
+
+IDENTITY_POSE9 = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+
+def _hide_poses(pose: torch.Tensor, visible: torch.Tensor) -> torch.Tensor:
+  """Masked pose9s (B, T, 9) replaced by the identity: hidden poses may be zeros, whose
+  rotation would be undefined (and its gradient NaN) in points mode."""
+  identity = pose.new_tensor(IDENTITY_POSE9)
+  return torch.where(visible.unsqueeze(-1), pose, identity)
+
+
+def full_precision(x: torch.Tensor):
+  """Autocast off: point geometry stays float32 (bfloat16 would round a point 2 m away
+  to ~1.6 cm, as coarse as the offsets between neighbouring points)."""
+  return torch.autocast(device_type=x.device.type, enabled=False)
+
+
+def move_points(pose: torch.Tensor, points: torch.Tensor) -> torch.Tensor:
+  """Body-frame ``points`` (B, P, 3) placed by pose9s ``pose`` (B, T, 9) -> (B, T, P, 3)."""
+  with full_precision(pose):
+    rot = rot6_matrix(pose[..., 3:9].float())
+    return torch.einsum("btij,bpj->btpi", rot, points.float()) + pose[:, :, None, :3].float()
+
+
+def turn_vectors(pose: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
+  """Like ``move_points`` without the translation (normals)."""
+  with full_precision(pose):
+    return torch.einsum("btij,bpj->btpi", rot6_matrix(pose[..., 3:9].float()), vectors.float())
+
+
 # Parameter groups (ProtoMotions names), for per-group learning rates.
 GROUP_PREFIXES: dict[str, tuple[str, ...]] = {
   "proprio": ("proprio_tokenizer.", "proprio_embed"),
   "human": ("dense_tokenizer.", "dense_embed"),
   "cartesian": ("slot_tokenizer.", "body_embed.", "slot_embed"),
   "goals": ("root_waypoint_encoder.", "root_waypoint_embedding"),
-  "object": ("object_pose_encoder.", "object_type_embeddings", "object_point_mlp.", "object_shape_projection."),
+  "object": (
+    "object_pose_encoder.", "object_type_embeddings", "object_point_mlp.", "object_shape_projection.",
+    "patch_point_mlp.", "patch_projection.", "keypoint_mlp.", "keypoint_projection.",
+  ),
+  "contact": ("hint_", "limb_", "proposer_"),
   "condition_time": ("cond_time_mlp.",),
   "transformer": ("cond_encoder.",),
   "action_head": ("head.", "time_mlp."),
@@ -222,14 +321,38 @@ class FlowStudent(nn.Module):
     self.slot_embed = nn.Parameter(torch.zeros(1, 1, d))
     self.root_waypoint_encoder = _mlp(4, d)
     self.root_waypoint_embedding = nn.Parameter(torch.zeros(1, d))
-    self.object_pose_encoder = _mlp(9, d)
+    if cfg.object_repr not in ("pose", "points"):
+      raise ValueError("object_repr must be 'pose' or 'points'")
+    if cfg.points and not cfg.use_shape:
+      raise ValueError("object_repr 'points' needs the surface points (use_shape)")
+    if cfg.contact_limbs and not (cfg.points and cfg.object_goal_steps):
+      raise ValueError("contact hints need object_repr 'points' and the object goal tokens")
+    if cfg.points and not cfg.object_keypoints <= cfg.object_points >= max(cfg.object_patches, cfg.patch_neighbors):
+      raise ValueError("keypoints, patches and neighbours must fit the point set")
     # history, keyframe, shape (, goal trajectory)
     self.object_type_embeddings = nn.Parameter(torch.zeros(4 if cfg.object_goal_steps else 3, d))
-    if cfg.use_shape:
-      self.object_point_mlp = nn.Sequential(
-        nn.Linear(3, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU(), nn.Linear(128, 128), nn.SiLU()
-      )
-      self.object_shape_projection = nn.Linear(128, d)
+    if not cfg.points:
+      self.object_pose_encoder = _mlp(9, d)
+      if cfg.use_shape:
+        self.object_point_mlp = nn.Sequential(
+          nn.Linear(3, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU(), nn.Linear(128, 128), nn.SiLU()
+        )
+        self.object_shape_projection = nn.Linear(128, d)
+    else:
+      self.patch_point_mlp = nn.Sequential(nn.Linear(6, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU())
+      self.patch_projection = _mlp(128 + 6, d)
+      self.keypoint_mlp = nn.Sequential(nn.Linear(6, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU())
+      self.keypoint_projection = nn.Linear(128, d)
+    if cfg.contact_limbs:
+      nl = cfg.contact_limbs
+      self.hint_point_mlp = _mlp(6, d)
+      self.hint_bin_embed = nn.Embedding(cfg.contact_bins + 1, d)
+      self.hint_embed = nn.Parameter(torch.zeros(1, 1, d))
+      self.limb_embed = nn.Parameter(torch.zeros(nl, d))
+      self.limb_query = nn.Parameter(torch.randn(nl, d) * 0.02)
+      self.proposer_time = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, cfg.contact_bins + 1))
+      self.proposer_query = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, cfg.pointer_dim))
+      self.proposer_key = nn.Sequential(nn.Linear(6 + d, d), nn.SiLU(), nn.Linear(d, cfg.pointer_dim))
     self.cond_time_mlp = nn.Sequential(nn.Linear(cfg.time_embed_dim, d), nn.SiLU(), nn.Linear(d, d))
 
     layer = nn.TransformerEncoderLayer(
@@ -258,6 +381,8 @@ class FlowStudent(nn.Module):
       keys.append(SHAPE)
     if self.cfg.object_goal_steps:
       keys += [OBJECT_GOAL, OBJECT_GOAL_TIMES, OBJECT_GOAL_MASK]
+    if self.cfg.contact_limbs:
+      keys += [HINT_POINT, HINT_BIN, HINT_AGE, HINT_MASK]
     return keys
 
   @torch.no_grad()
@@ -285,6 +410,11 @@ class FlowStudent(nn.Module):
 
   def encode_cond(self, td: TensorDict) -> torch.Tensor:
     """Condition feature (B, d): the encoder output at the current proprio token."""
+    return self._encode(td)[0]
+
+  def _encode(self, td: TensorDict) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """``encode_cond`` and, in points mode, what the proposer reads: the surface points
+    and normals in the torso heading frame, each point's patch and the patches' outputs."""
     cfg = self.cfg
     history = td[PROPRIO].float()
     b = history.shape[0]
@@ -332,43 +462,171 @@ class FlowStudent(nn.Module):
     tokens.append(token.masked_fill(~visible.unsqueeze(-1), 0.0))
     pads.append(~visible)
 
-    # Object: sensed history (never dropped), keyframe and past keyframes, shape.
+    # Object: sensed history (never dropped), keyframe and past keyframes, shape, goals.
+    aux: dict[str, torch.Tensor] = {}
+    if cfg.points:
+      surface = td[SHAPE].float().view(b, cfg.object_points, 6)
+      pts, normals = surface[..., :3], surface[..., 3:]
+      history = td[OBJECT_HISTORY].float().view(b, cfg.object_history_steps, 9)
+      now = history[:, -1:]
+      keypoints = pts[:, : cfg.object_keypoints]
+      key_now = move_points(now, keypoints)[:, 0]
+      encode = lambda pose: self._keypoint_tokens(pose, keypoints, key_now)  # noqa: E731
+    else:
+      encode = self.object_pose_encoder
     obj = td[OBJECT_HISTORY].float().view(b, cfg.object_history_steps, 9)
     tokens.append(
-      self.object_pose_encoder(obj) + self.object_type_embeddings[0]
+      encode(obj) + self.object_type_embeddings[0]
       + self._time_tokens(self._object_offsets.expand(b, -1))
     )  # fmt: skip
     pads.append(torch.zeros(b, cfg.object_history_steps, dtype=torch.bool, device=device))
     visible = td[KEYFRAME_OBJECT_MASK].float().view(b, 1) > 0.5
-    value = td[KEYFRAME_OBJECT].float().view(b, 9).masked_fill(~visible, 0.0)
+    value = _hide_poses(td[KEYFRAME_OBJECT].float().view(b, 1, 9), visible)
     remaining = td[KEYFRAME_TIME].float().view(b, 1).masked_fill(~visible, 0.0)
-    token = (self.object_pose_encoder(value) + self.object_type_embeddings[1])[:, None] + self._time_tokens(remaining)
+    token = encode(value) + self.object_type_embeddings[1] + self._time_tokens(remaining)
     tokens.append(token.masked_fill(~visible.unsqueeze(-1), 0.0))
     pads.append(~visible)
     if cfg.keyframe_history:
       h = cfg.keyframe_history
       visible = td[PAST_OBJECT_MASK].float().view(b, h) > 0.5
-      value = td[PAST_OBJECT].float().view(b, h, 9).masked_fill(~visible.unsqueeze(-1), 0.0)
+      value = _hide_poses(td[PAST_OBJECT].float().view(b, h, 9), visible)
       elapsed = td[PAST_OBJECT_TIME].float().view(b, h).masked_fill(~visible, 0.0)
-      token = self.object_pose_encoder(value) + self.object_type_embeddings[1] + self._time_tokens(elapsed)
+      token = encode(value) + self.object_type_embeddings[1] + self._time_tokens(elapsed)
       tokens.append(token.masked_fill(~visible.unsqueeze(-1), 0.0))
       pads.append(~visible)
-    if cfg.use_shape:
-      points = td[SHAPE].float().view(b, cfg.object_points, 3)
+    patch_at = None
+    if cfg.points:
+      ego = move_points(now, pts)[:, 0]
+      ego_normals = turn_vectors(now, normals)[:, 0]
+      patch, assign = self._patch_tokens(pts, ego, ego_normals)
+      patch_at = sum(t.shape[1] for t in tokens)
+      tokens.append(patch + self.object_type_embeddings[2])
+      pads.append(torch.zeros(b, cfg.object_patches, dtype=torch.bool, device=device))
+      aux.update(points=ego, normals=ego_normals, assign=assign)
+    elif cfg.use_shape:
+      points = td[SHAPE].float()[..., :3].reshape(b, cfg.object_points, 3)  # a bank with normals works too
       shape = self.object_shape_projection(self.object_point_mlp(points).amax(dim=1))
       tokens.append((shape + self.object_type_embeddings[2])[:, None])
       pads.append(torch.zeros(b, 1, dtype=torch.bool, device=device))
     if cfg.object_goal_steps:
       g = cfg.object_goal_steps
       visible = td[OBJECT_GOAL_MASK].float().view(b, g) > 0.5
-      value = td[OBJECT_GOAL].float().view(b, g, 9).masked_fill(~visible.unsqueeze(-1), 0.0)
+      value = _hide_poses(td[OBJECT_GOAL].float().view(b, g, 9), visible)
       ahead = td[OBJECT_GOAL_TIMES].float().view(b, g).masked_fill(~visible, 0.0)
-      token = self.object_pose_encoder(value) + self.object_type_embeddings[3] + self._time_tokens(ahead)
+      token = encode(value) + self.object_type_embeddings[3] + self._time_tokens(ahead)
+      tokens.append(token.masked_fill(~visible.unsqueeze(-1), 0.0))
+      pads.append(~visible)
+    if cfg.contact_limbs:
+      nl = cfg.contact_limbs
+      visible = td[HINT_MASK].float().view(b, nl) > 0.5
+      idx = td[HINT_POINT].long().view(b, nl).clamp(0, cfg.object_points - 1)
+      at = idx.unsqueeze(-1).expand(-1, -1, 3)
+      where = torch.cat([torch.gather(ego, 1, at), torch.gather(ego_normals, 1, at)], dim=-1)
+      age = td[HINT_AGE].float().view(b, nl).masked_fill(~visible, 0.0)
+      bins = td[HINT_BIN].long().view(b, nl).clamp(0, cfg.contact_bins)
+      token = (
+        self.hint_point_mlp(where) + self.hint_bin_embed(bins) + self.limb_embed + self.hint_embed
+        + self._time_tokens(-age)
+      )  # fmt: skip
       tokens.append(token.masked_fill(~visible.unsqueeze(-1), 0.0))
       pads.append(~visible)
 
     out = self.cond_encoder(torch.cat(tokens, dim=1), src_key_padding_mask=torch.cat(pads, dim=1))
-    return out[:, current]
+    if patch_at is not None:
+      aux["patches"] = out[:, patch_at : patch_at + cfg.object_patches]
+    return out[:, current], aux
+
+  def _keypoint_tokens(self, pose: torch.Tensor, keypoints: torch.Tensor, now: torch.Tensor) -> torch.Tensor:
+    """One token per pose9 (B, T, 9): the keypoints moved there, with their offsets from
+    where they are now (B, K, 3), a shared PointNet, max over the keypoints."""
+    x = move_points(pose, keypoints)
+    with full_precision(x):
+      feat = torch.cat([x, x - now[:, None]], dim=-1)
+    return self.keypoint_projection(self.keypoint_mlp(feat).amax(dim=2))
+
+  def _patch_tokens(
+    self, body: torch.Tensor, ego: torch.Tensor, normals: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Patch tokens (B, C, d) around the first C points, and each point's patch (B, P).
+    Neighbours are found in the body frame (the object is rigid: the same as in the
+    torso frame, without the sensor noise of its pose)."""
+    cfg = self.cfg
+    c, k = cfg.object_patches, cfg.patch_neighbors
+    b = body.shape[0]
+    with full_precision(ego):
+      body = body.float()
+      dist = torch.cdist(body[:, :c], body)  # (B, C, P)
+      near = dist.topk(k, dim=-1, largest=False).indices  # (B, C, k)
+      assign = dist.argmin(dim=1)  # (B, P)
+      flat = near.reshape(b, c * k, 1).expand(-1, -1, 3)
+      centre, centre_n = ego[:, :c], normals[:, :c]
+      offset = torch.gather(ego, 1, flat).view(b, c, k, 3) - centre[:, :, None]
+      feat = torch.cat([offset, torch.gather(normals, 1, flat).view(b, c, k, 3)], dim=-1)
+    pooled = self.patch_point_mlp(feat).amax(dim=2)
+    return self.patch_projection(torch.cat([pooled, centre, centre_n], dim=-1)), assign
+
+  # ---------------------------------------------------------------- proposer
+
+  def proposer_logits(self, h: torch.Tensor, aux: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per limb: onset bin logits (B, L, contact_bins + 1; the last class is none) and
+    pointer logits over the surface points (B, L, P)."""
+    q = h[:, None] + self.limb_query
+    time_logits = self.proposer_time(q)
+    patch = torch.gather(aux["patches"], 1, aux["assign"].unsqueeze(-1).expand(-1, -1, h.shape[-1]))
+    keys = self.proposer_key(torch.cat([aux["points"], aux["normals"], patch], dim=-1))
+    point_logits = torch.einsum("bld,bpd->blp", self.proposer_query(q), keys) / math.sqrt(self.cfg.pointer_dim)
+    return time_logits, point_logits
+
+  @torch.no_grad()
+  def propose(
+    self, td: TensorDict, sample: bool = False, generator: torch.Generator | None = None
+  ) -> dict[str, torch.Tensor]:
+    """Contact hints from a hint-free pass: per limb the onset bin and the point (argmax,
+    or drawn with ``sample``), whether a hint is given (bin not none) and the log
+    probability of the choice (``hint_log_prob``, summed over limbs)."""
+    td = td.clone(False)
+    td[HINT_MASK] = torch.zeros_like(td[HINT_MASK])
+    h, aux = self._encode(td)
+    time_logits, point_logits = self.proposer_logits(h, aux)
+    lt, lp = time_logits.float().log_softmax(-1), point_logits.float().log_softmax(-1)
+    if sample:
+      bins = torch.multinomial(lt.exp().flatten(0, 1), 1, generator=generator).view(lt.shape[:2])
+      point = torch.multinomial(lp.exp().flatten(0, 1), 1, generator=generator).view(lp.shape[:2])
+    else:
+      bins, point = lt.argmax(-1), lp.argmax(-1)
+    given = bins < self.cfg.contact_bins
+    logp = lt.gather(-1, bins[..., None])[..., 0] + torch.where(given, lp.gather(-1, point[..., None])[..., 0], 0.0)
+    return {HINT_BIN: bins, HINT_POINT: point, HINT_MASK: given.float(), "hint_log_prob": logp.sum(-1)}
+
+  def proposer_loss(
+    self, h: torch.Tensor, aux: dict[str, torch.Tensor], td: TensorDict, free: torch.Tensor
+  ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Cross-entropy of the onset bins and a soft cross-entropy of the pointer (Gaussian
+    of ``pointer_sigma`` around the labelled point, over the sample's own point set),
+    on the samples ``free`` (B,) only."""
+    cfg = self.cfg
+    time_logits, point_logits = self.proposer_logits(h, aux)
+    label = td[LABEL_BIN].long()
+    w = free.float()[:, None].expand_as(label)
+    ce = nn.functional.cross_entropy(time_logits.float().flatten(0, 1), label.flatten(), reduction="none").view_as(w)
+    n = w.sum().clamp(min=1.0)
+    time_ce = (ce * w).sum() / n
+    acc = ((time_logits.argmax(-1) == label).float() * w).sum() / n
+    body = td[SHAPE].float()[..., :3]
+    d2 = (body[:, None] - td[LABEL_POINT].float()[:, :, None]).square().sum(-1)  # (B, L, P)
+    target = (-d2 / (2 * cfg.pointer_sigma**2)).softmax(-1)
+    lp = point_logits.float().log_softmax(-1)
+    wp = w * (label < cfg.contact_bins).float()
+    m = wp.sum().clamp(min=1.0)
+    point_ce = (-(target * lp).sum(-1) * wp).sum() / m
+    hit = (d2.gather(-1, lp.argmax(-1, keepdim=True))[..., 0] <= (2 * cfg.pointer_sigma) ** 2).float()
+    info = {
+      "proposer_time_ce": time_ce.detach(), "proposer_time_acc": acc.detach(),
+      "proposer_point_ce": point_ce.detach(), "proposer_point_hit": ((hit * wp).sum() / m).detach(),
+      "proposer_samples": free.float().sum().detach(),
+    }  # fmt: skip
+    return time_ce + point_ce, info
+
 
   # -------------------------------------------------------------------- head
 
@@ -412,9 +670,14 @@ class FlowStudent(nn.Module):
   def loss(
     self, td: TensorDict, target: torch.Tensor, generator: torch.Generator | None = None
   ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Flow-matching x0 loss on teacher actions; condition dropout on the mask keys."""
+    """Flow-matching x0 loss on teacher actions; condition dropout on the mask keys. With
+    contact hints, plus ``proposer_weight`` x the proposer's loss on the object-mode
+    samples that show no hint (decided before the dropout)."""
     cfg = self.cfg
     td = td.clone(False)
+    free = None
+    if cfg.contact_limbs:
+      free = (td[OBJECT_GOAL_MASK].amax(-1) > 0.5) & (td[HINT_MASK].amax(-1) < 0.5)
     drop = cfg.train_condition_dropout
     if drop > 0:
       for key in cfg.condition_mask_keys:
@@ -426,6 +689,11 @@ class FlowStudent(nn.Module):
     noise = torch.randn(target.shape, device=target.device, generator=generator)
     t = torch.sigmoid(cfg.time_logit_mean + cfg.time_logit_std * torch.randn(b, 1, device=target.device, generator=generator))
     a_t = (1.0 - t) * noise + t * target
-    x0 = self.x0_pred(td, a_t, t)
-    loss = (x0 - target).square().mean()
-    return loss, {"loss": loss.detach(), "x0_err": (x0 - target).norm(dim=-1).mean().detach()}
+    h, aux = self._encode(td)
+    x0 = self._head_x0(h, a_t, t)
+    fm = (x0 - target).square().mean()
+    info = {"loss": fm.detach(), "x0_err": (x0 - target).norm(dim=-1).mean().detach()}
+    if free is None:
+      return fm, info
+    prop, prop_info = self.proposer_loss(h, aux, td, free)
+    return fm + cfg.proposer_weight * prop, {**info, **prop_info}

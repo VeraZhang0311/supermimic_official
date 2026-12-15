@@ -141,7 +141,7 @@ def test_loss_backward_and_condition_dropout_spares_sensed_inputs():
   loss.backward()
   assert torch.isfinite(loss) and info["x0_err"] > 0
   groups = {model.parameter_group(n) for n, p in model.named_parameters() if p.grad is not None}
-  assert groups == set(M.GROUP_PREFIXES)
+  assert groups == set(M.GROUP_PREFIXES) - {"contact"}  # the pose students have no hints
   assert M.OBJECT_HISTORY not in cfg.condition_mask_keys and M.PROPRIO not in cfg.condition_mask_keys
 
 

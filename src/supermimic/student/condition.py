@@ -5,8 +5,9 @@ Port of ``protomotions/envs/hoi/multimodal_keyframe_condition.py`` (variant v3,
 arm E) onto Supermimic's reference library, sampled at integer frames (50 Hz).
 
 Modes, drawn per episode with ``mode_probabilities`` (default dense / vr3pt / planner /
-object = 0 / 0.2 / 0.4 / 0.4; the 27k student was 0.4 / 0.2 / 0.4 / -, ProtoMotions
-0.3 / 0.3 / 0.4 / -; the replay draws its update batches with the same quotas):
+object = 0 / 0.1 / 0 / 0.9, the contact student; objgoal was 0 / 0.2 / 0.4 / 0.4, the 27k
+student 0.4 / 0.2 / 0.4 / -, ProtoMotions 0.3 / 0.3 / 0.4 / -; the replay draws its update
+batches with the same quotas):
 
   0 dense    reduced64 whole-body reference at the seven standard slots
              (1, 2, 5, 7, 12, 18, 25 frames ahead)
@@ -31,6 +32,18 @@ Evaluation can gate the planner's keyframes on completion (``KeyframeGate``): a
 keyframe missed at its deadline is held and the reference clock goes back, instead
 of the next one coming regardless.
 
+Contact hints (a model with ``contact_limbs``, object mode only): ``ContactLabels``
+of the library say per frame and limb when the next contact comes (an onset bin) and
+where. Every ``hint_window_s`` from the episode start a hint is decided per limb and
+then held: shown with probability rho (an episode-level ``hint_levels`` draw) when a
+contact comes within the bins, as the point of the world's surface point set nearest
+the contact (``hint_jitter_probability``: the bin one off and the point another within
+``hint_jitter_m``); the observation carries the hint's age. Evaluation forces the hints
+(``hints``): "none", "oracle" (every hint, exact), "mirror" (the oracle's, each limb's
+given to its counterpart) or "external" (set by the caller at the decisions, e.g. the
+student's proposer, ``set_hints``). The labels now (bin and object-frame point per limb)
+ride along for the proposer's loss.
+
 All modes: the proprio history (10 frames) and the sensed object pose history
 (10 frames) with student-only sensor noise, and the object's 128 local surface
 points. Every pose is in the current torso heading frame with the current torso
@@ -47,7 +60,7 @@ current state belongs to frame ``time_steps - 1`` and slot ``s`` reads frame
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
@@ -64,13 +77,17 @@ from tensordict import TensorDict
 
 from supermimic.hoi.physics_hw3 import MID360
 from supermimic.student import model as M
+from supermimic.student.contact import MIRROR, ContactLabelCfg, library_contact_labels
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
 
 MODES = ("dense", "vr3pt", "planner", "object")
 DENSE, VR3PT, PLANNER, OBJECT = range(4)
-MODE_PROBABILITIES = (0.0, 0.20, 0.40, 0.40)  # the user's mix (2026-12-09); 27k: 0.4 / 0.2 / 0.4 / -
+MODE_PROBABILITIES = (0.0, 0.10, 0.0, 0.90)  # the user's contact-student mix (2026-12-15); objgoal 0 / 0.2 / 0.4 / 0.4
+HINT_LEVELS = (0.0, 0.5, 1.0)
+HINT_LEVEL_PROBABILITIES = (0.4, 0.2, 0.4)  # hint-free / half / all (blueprint v2, 2026-12-15)
+HINT_SOURCES = ("none", "oracle", "mirror", "external")
 STANDARD_STEPS = (1, 2, 5, 7, 12, 18, 25)
 OBJECT_GOAL_FRAMES = (1, 5, 10, 15, 25, 40, 50, 75, 100, 150)  # 0.02 ... 3 s at 50 Hz (user, 2026-12-09)
 SHAPE_GROUPS = 32  # precomputed FPS point sets per object variant
@@ -114,6 +131,14 @@ class StudentInputsCfg:
   point set of ``shape_groups``, ``shape_noise``); off in evaluation."""
   shape_groups: int = SHAPE_GROUPS
   shape_noise: float = SHAPE_NOISE
+  hint_levels: tuple[float, ...] = HINT_LEVELS
+  hint_level_probabilities: tuple[float, ...] = HINT_LEVEL_PROBABILITIES
+  """Object-mode episodes draw a hint level rho with these probabilities."""
+  hint_window_s: float = 0.5
+  """Hints are decided at this interval from the episode start and held in between."""
+  hint_jitter_probability: float = 0.3
+  hint_jitter_m: float = 0.03
+  contact: ContactLabelCfg = field(default_factory=ContactLabelCfg)
 
 
 def mode_probabilities(cfg: StudentInputsCfg) -> tuple[float, ...]:
@@ -230,8 +255,41 @@ def root_payload(hinv, origin, pos, quat) -> torch.Tensor:
   return torch.stack([xy[..., 0], xy[..., 1], torch.sin(yaw), torch.cos(yaw)], dim=-1)
 
 
-def _uniform(shape, scale: float, gen: torch.Generator, device) -> torch.Tensor:
+def _uniform(shape, scale: float, gen: torch.Generator | None, device) -> torch.Tensor:
   return (torch.rand(shape, generator=gen, device=device) * 2 - 1) * scale
+
+
+def position_noise(shape, scale: float, gen: torch.Generator, device) -> torch.Tensor:
+  """``_uniform`` noise on the first three columns (point positions), none on the rest (normals)."""
+  noise = _uniform(shape, scale, gen, device)
+  noise[..., 3:] = 0.0
+  return noise
+
+
+def nearest_point(points: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+  """Index (N, L) of the point of ``points`` (N, P, 3) nearest each ``query`` (N, L, 3)."""
+  return torch.cdist(query, points).argmin(-1)
+
+
+def jitter_hints(
+  points: torch.Tensor, index: torch.Tensor, bins: torch.Tensor, num_bins: int, radius: float,
+  probability: float, gen: torch.Generator,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Hints (N, L) perturbed with ``probability`` each: the bin one up or down (kept in
+  ``[0, num_bins)``) and the point moved to another of ``points`` (N, P, 3) within
+  ``radius`` of it, if there is one."""
+  n, nl = index.shape
+  dev = index.device
+  hit = torch.rand(n, nl, generator=gen, device=dev) < probability
+  step = torch.randint(2, (n, nl), generator=gen, device=dev) * 2 - 1
+  new_bins = torch.where(hit, (bins + step).clamp(0, num_bins - 1), bins)
+  at = torch.gather(points, 1, index[..., None].expand(-1, -1, 3))
+  d = torch.cdist(at, points)  # (N, L, P)
+  near = (d <= radius) & (d > 0)
+  score = torch.rand(d.shape, generator=gen, device=dev) * near
+  other = score.argmax(-1)
+  new_index = torch.where(hit & near.any(-1), other, index)
+  return new_index, new_bins
 
 
 def _rotvec_quat(v: torch.Tensor) -> torch.Tensor:
@@ -259,6 +317,7 @@ class StudentInputs:
     forced_mode: int | None = None,
     all_visible: bool = False,
     gate: KeyframeGate | None = None,
+    hints: str | None = None,
   ):
     if cfg.keyframe_rule not in KEYFRAME_RULES:
       raise ValueError(f"keyframe_rule must be one of {sorted(KEYFRAME_RULES)}")
@@ -306,6 +365,17 @@ class StudentInputs:
     self.goal_frames = torch.tensor(cfg.object_goal_frames, dtype=torch.long, device=self.device)
     self.forced_mode, self.all_visible = forced_mode, all_visible
     self.gen = torch.Generator(device=self.device).manual_seed(seed)
+    if hints is not None and hints not in HINT_SOURCES:
+      raise ValueError(f"hints must be one of {HINT_SOURCES}")
+    if len(cfg.hint_levels) != len(cfg.hint_level_probabilities):
+      raise ValueError("hint_levels and hint_level_probabilities differ in length")
+    self.hints = hints
+    self.contact = None
+    if model_cfg.contact_limbs:
+      if self.shape_bank.shape[-1] != 6:
+        raise ValueError("contact hints point into point sets with normals")
+      self.contact = library_contact_labels(self.lib, self.motion, self.fk, names, self.dt, cfg.contact)
+      self.window = max(1, round(cfg.hint_window_s / self.dt))
 
     n, dev, h = self.n, self.device, cfg.keyframe_history
     self.mode = torch.zeros(n, dtype=torch.long, device=dev)
@@ -327,6 +397,13 @@ class StudentInputs:
     self.shape_group = torch.zeros(n, dtype=torch.long, device=dev)
     self.shape_offset = torch.zeros(n, *self.shape_bank.shape[2:], device=dev)
     self.mode_draws = torch.zeros(len(MODES), dtype=torch.long, device=dev)
+    nl = model_cfg.contact_limbs
+    self.hint_level = torch.zeros(n, device=dev)
+    self.hint_point = torch.zeros(n, nl, dtype=torch.long, device=dev)
+    self.hint_bin = torch.zeros(n, nl, dtype=torch.long, device=dev)
+    self.hint_shown = torch.zeros(n, nl, dtype=torch.bool, device=dev)
+    self.hint_since = torch.zeros(n, dtype=torch.long, device=dev)  # episode step of the decision
+    self.hint_due = torch.zeros(n, dtype=torch.bool, device=dev)
 
   # ------------------------------------------------------------------ episodes
 
@@ -353,7 +430,15 @@ class StudentInputs:
         dim=-1,
       )
       self.shape_group[ids] = torch.randint(self.shape_bank.shape[1], (m,), generator=gen, device=dev)
-      self.shape_offset[ids] = _uniform((m, *self.shape_offset.shape[1:]), self.cfg.shape_noise, gen, dev)
+      self.shape_offset[ids] = position_noise((m, *self.shape_offset.shape[1:]), self.cfg.shape_noise, gen, dev)
+    if self.contact is not None:
+      if self.hints is None:
+        probs = torch.tensor(self.cfg.hint_level_probabilities, dtype=torch.float32, device=dev)
+        levels = torch.tensor(self.cfg.hint_levels, dtype=torch.float32, device=dev)
+        self.hint_level[ids] = levels[torch.multinomial(probs, m, replacement=True, generator=gen)]
+      else:
+        self.hint_level[ids] = 0.0 if self.hints == "none" else 1.0
+      self.hint_shown[ids] = False
     self.deadline[ids] = self._draw_deadline(ids, t, clip_last)
     self.past_valid[ids] = False
     self.past_deadline[ids] = 0
@@ -497,6 +582,61 @@ class StudentInputs:
     vlin = plin + torch.cross(pang, arm, dim=-1)
     return torch.cat([pos, vpos], dim=-2), torch.cat([quat, pquat], dim=-2), torch.cat([lin, vlin], dim=-2)
 
+  # ------------------------------------------------------------------- hints
+
+  def _points(self) -> torch.Tensor:
+    """Every world's surface point set as observed (N, P, 3 | 6)."""
+    return self.shape_bank[self.cmd.world_variant, self.shape_group] + self.shape_offset
+
+  def _hints(self, t: torch.Tensor, points: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Decide the due hints (see the module doc) and return the hint and label inputs."""
+    step = self.env.episode_length_buf
+    label_bin, label_point = self.contact.at(t)
+    nb = self.mcfg.contact_bins
+    self.hint_due = (step % self.window == 0) & (self.mode == OBJECT)
+    self.hint_shown &= (self.mode == OBJECT)[:, None]
+    ids = torch.nonzero(self.hint_due).flatten()
+    if len(ids) and self.hints != "external":
+      gen, dev = self.gen, self.device
+      pts = points[ids, :, :3]
+      bins = label_bin[ids]
+      index = nearest_point(pts, label_point[ids])
+      shown = (torch.rand(bins.shape, generator=gen, device=dev) < self.hint_level[ids, None]) & (bins < nb)
+      if self.hints is None:
+        index, bins = jitter_hints(
+          pts, index, bins, nb, self.cfg.hint_jitter_m, self.cfg.hint_jitter_probability, gen
+        )  # fmt: skip
+      if self.hints == "mirror":
+        mirror = torch.tensor(MIRROR, device=dev)
+        index, bins, shown = index[:, mirror], bins[:, mirror], shown[:, mirror]
+      self._store_hints(ids, index, bins, shown)
+    elif len(ids):
+      self.hint_shown[ids] = False  # until the caller sets them
+      self.hint_since[ids] = step[ids]
+    age = (step - self.hint_since).float()[:, None] * self.dt
+    return {
+      M.HINT_POINT: self.hint_point.clone(),
+      M.HINT_BIN: self.hint_bin.clone(),
+      M.HINT_AGE: age.expand(-1, self.mcfg.contact_limbs).clone(),
+      M.HINT_MASK: self.hint_shown.float(),
+      M.LABEL_BIN: label_bin,
+      M.LABEL_POINT: label_point,
+    }
+
+  def _store_hints(self, ids: torch.Tensor, index: torch.Tensor, bins: torch.Tensor, shown: torch.Tensor) -> None:
+    self.hint_point[ids], self.hint_bin[ids], self.hint_shown[ids] = index, bins, shown
+    self.hint_since[ids] = self.env.episode_length_buf[ids]
+
+  def set_hints(self, td: TensorDict, ids: torch.Tensor, hints: dict[str, torch.Tensor]) -> None:
+    """External hints (``hints="external"``) for worlds ``ids``, decided now: held like
+    drawn ones, and written into this step's observation ``td``."""
+    shown = hints[M.HINT_MASK] > 0.5
+    self._store_hints(ids, hints[M.HINT_POINT], hints[M.HINT_BIN], shown)
+    td[M.HINT_POINT][ids] = hints[M.HINT_POINT]
+    td[M.HINT_BIN][ids] = hints[M.HINT_BIN]
+    td[M.HINT_MASK][ids] = shown.float()
+    td[M.HINT_AGE][ids] = 0.0
+
   # ----------------------------------------------------------------- observe
 
   @torch.no_grad()
@@ -611,7 +751,9 @@ class StudentInputs:
       obs[M.OBJECT_GOAL_TIMES] = (self.goal_frames.float() * self.dt).expand(n, g).clone()
       obs[M.OBJECT_GOAL_MASK] = (self.mode == OBJECT).float()[:, None].expand(n, g).clone()
     if mcfg.use_shape:
-      obs[M.SHAPE] = self.shape_bank[self.cmd.world_variant, self.shape_group] + self.shape_offset
+      obs[M.SHAPE] = self._points()
+    if self.contact is not None:
+      obs.update(self._hints(t, obs[M.SHAPE]))
     return TensorDict(obs, batch_size=[n], device=dev)
 
 
@@ -644,8 +786,9 @@ def expand(
   generator: torch.Generator | None = None,
 ) -> TensorDict:
   """Inverse of ``compact``: zeros for the never-visible bodies, the variant's point set
-  (``shape_points`` a bank (variants, groups, points, 3) or one set per variant) with
-  fresh per-point uniform noise of ``shape_noise``."""
+  (``shape_points`` a bank (variants, groups, points, 3 | 6) or one set per variant) with
+  fresh per-point uniform noise of ``shape_noise`` on the positions. The hints index the
+  set, so their points stay those of the stored group."""
   b, k = td.batch_size[0], td[M.CART].shape[1]
   out = {key: v for key, v in td.items() if key not in (M.CART, M.CART_MASK, VARIANT, SHAPE_GROUP)}
   cart = td[M.CART].new_zeros(b, k, num_bodies, 12)
@@ -658,6 +801,6 @@ def expand(
     group = td[SHAPE_GROUP] if SHAPE_GROUP in td.keys() else torch.zeros_like(td[VARIANT])
     points = bank[td[VARIANT], group]
     if shape_noise > 0:
-      points = points + _uniform(points.shape, shape_noise, generator, points.device)
+      points = points + position_noise(points.shape, shape_noise, generator, points.device)
     out[M.SHAPE] = points
   return TensorDict(out, batch_size=td.batch_size, device=td.device)

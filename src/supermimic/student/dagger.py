@@ -14,6 +14,11 @@ One iteration:
      point sets get fresh per-point noise (``inputs.shape_noise``) in every batch.
   3. The rollout joins the ring.
 
+The contact student (``object_repr = "points"`` with ``contact_limbs``) adds the
+proposer's loss on the hint-free object-mode samples (``FlowStudent.loss``) and is
+evaluated in object mode once per ``eval_hints`` source: without hints, with the
+oracle's, and with its own proposer's.
+
 The student's input normalizers record the collected observations until
 ``norm_freeze_iteration``. Resets follow the env's ``ReturnSampler`` on the env
 rewards (low-return bins more often), as the teacher's training did.
@@ -69,7 +74,9 @@ EVAL_DASHBOARD = {
   "first_fail_s": "first_fail_s",
   "body_err_m": "body_err_m/mean",
   "object_pos_err_m": "object_pos_err_m/mean",
+  "proposer_hint_rate": "proposer_hint_rate",
 }
+PROPOSER_DASHBOARD = ("proposer_time_acc", "proposer_point_hit", "proposer_time_ce", "proposer_point_ce")
 
 
 def eval_dashboard(row: dict, name: str) -> dict[str, float]:
@@ -83,8 +90,14 @@ def eval_dashboard(row: dict, name: str) -> dict[str, float]:
 
 
 def _model_cfg() -> M.StudentModelCfg:
-  """The current recipe: the released architecture plus the object goal tokens."""
-  return M.StudentModelCfg(object_goal_steps=len(OBJECT_GOAL_FRAMES))
+  """The current recipe: the released architecture with the object goal tokens, the
+  object as surface points in the torso frame and contact hints (blueprint v2)."""
+  return M.StudentModelCfg(object_goal_steps=len(OBJECT_GOAL_FRAMES), object_repr="points", contact_limbs=len(M.LIMBS))
+
+
+def eval_name(mode: int, hints: str = "none") -> str:
+  """``object`` without hints, ``object_<source>`` with them (``object_oracle`` ...)."""
+  return MODES[mode] if hints == "none" else f"{MODES[mode]}_{hints}"
 
 
 def _gpu_used_mib(device: str) -> float:
@@ -137,6 +150,9 @@ class DaggerCfg:
   """Play the teacher once through the student's evaluation harness at the start."""
   eval_modes: tuple[str, ...] = ()
   """Modes the evaluation plays (names of ``MODES``); empty: the trained ones."""
+  eval_hints: tuple[str, ...] = ("none", "oracle", "proposer")
+  """Hint sources of the object-mode evaluation (contact students): "none", "oracle",
+  "mirror", "proposer"."""
   log_dir: str | None = None
   run_name: str | None = None
   wandb_project: str = "supermimic_hoi_dagger"
@@ -184,8 +200,8 @@ class DaggerRunner:
     self.modes = trained_modes(cfg.inputs)
     self.eval_modes = [MODES.index(m) for m in cfg.eval_modes] if cfg.eval_modes else self.modes
     groups = cfg.inputs.shape_groups if cfg.inputs.noise else 1
-    # (variants, groups, points, 3); group 0 is the deterministic set the evaluation uses.
-    self.shape_bank = library_shape_bank(cfg.train_library, cfg.model.object_points, groups).to(device)
+    # (variants, groups, points, 3 | 6 with normals); group 0 is the deterministic set the evaluation uses.
+    self.shape_bank = library_shape_bank(cfg.train_library, cfg.model.object_points, groups, cfg.model.points).to(device)
     self.student = M.FlowStudent(cfg.model).to(device)
     self.inputs = StudentInputs(self.raw, cfg.inputs, cfg.model, self.shape_bank, seed=cfg.seed)
     self.candidates = self.inputs.candidates
@@ -256,6 +272,14 @@ class DaggerRunner:
       mode = td[M.MODE]
       stats["act_err"].index_add_(0, mode, err)
       stats["act_n"].index_add_(0, mode, torch.ones_like(err))
+      if M.HINT_MASK in td.keys():
+        obj = (td[M.OBJECT_GOAL_MASK].amax(-1) > 0.5).float()
+        shown = td[M.HINT_MASK].sum(-1)
+        stats.setdefault("hint_obj", torch.zeros((), device=self.device)).add_(obj.sum())
+        stats.setdefault("hint_limbs", torch.zeros((), device=self.device)).add_((shown * obj).sum())
+        stats.setdefault("hint_free", torch.zeros((), device=self.device)).add_(((shown == 0).float() * obj).sum())
+        coming = (td[M.LABEL_BIN] < self.cfg.model.contact_bins).float().sum(-1)
+        stats.setdefault("hint_coming", torch.zeros((), device=self.device)).add_((coming * obj).sum())
       executed = torch.where(self.teacher_exec[:, None], label, action)
       row = compact(td, self.candidates, self.cmd.world_variant, self.inputs.shape_group)
       row[M.EXPERT_ACTION] = label
@@ -290,6 +314,11 @@ class DaggerRunner:
     err = stats["act_err"] / stats["act_n"].clamp(min=1)
     for i in self.modes:
       out[f"action_mse/{MODES[i]}"] = float(err[i])
+    if "hint_obj" in stats:
+      obj = float(stats["hint_obj"].clamp(min=1))
+      out["hint/shown_limbs"] = float(stats["hint_limbs"]) / obj
+      out["hint/free_share"] = float(stats["hint_free"]) / obj
+      out["hint/labelled_limbs"] = float(stats["hint_coming"]) / obj
     return rollout, out
 
   # ------------------------------------------------------------------- update
@@ -302,7 +331,7 @@ class DaggerRunner:
       batch = self.replay.training_batch(rollout, cfg.batch_size)
       self.optimizer.zero_grad(set_to_none=True)
       total = len(batch)
-      loss_sum, x0_sum = 0.0, 0.0
+      sums: dict[str, float] = {}
       for lo in range(0, total, cfg.minibatch_size):
         part = batch[lo : lo + cfg.minibatch_size]
         td = expand(
@@ -312,8 +341,8 @@ class DaggerRunner:
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cfg.bf16 and self.device.startswith("cuda")):
           loss, info = self.student.loss(td, part[M.EXPERT_ACTION].float())
         (loss * (len(part) / total)).backward()
-        loss_sum += float(info["loss"]) * len(part)
-        x0_sum += float(info["x0_err"]) * len(part)
+        for k, v in info.items():
+          sums[k] = sums.get(k, 0.0) + float(v) * len(part)
       norm = torch.nn.utils.clip_grad_norm_(self.student.parameters(), cfg.grad_clip)
       if not torch.isfinite(norm):
         self.optimizer.zero_grad(set_to_none=True)
@@ -321,8 +350,8 @@ class DaggerRunner:
       self.optimizer.step()
       self.scheduler.step()
       self.updates += 1
-      logs["loss"] += loss_sum / total / cfg.updates_per_iteration
-      logs["x0_err"] += x0_sum / total / cfg.updates_per_iteration
+      for k, v in sums.items():
+        logs[k] = logs.get(k, 0.0) + v / total / cfg.updates_per_iteration
       logs["grad_norm"] += float(norm) / cfg.updates_per_iteration
     counts = torch.bincount(batch[M.MODE].long(), minlength=len(MODES)).float()
     for i in self.modes:
@@ -383,13 +412,24 @@ class DaggerRunner:
     from supermimic.student.evaluate import summary
 
     row = {}
-    for mode in self.eval_modes:
-      name = MODES[mode]
+    for mode, hints in self.eval_runs():
+      name = eval_name(mode, hints)
       t0 = time.time()
-      result = self.evaluator.run_student(self.student, mode)
+      result = self.evaluator.run_student(self.student, mode, hints=hints)
       row.update(result)
       print(f"[EVAL] iteration {self.iteration} {summary(result, name)} ({time.time() - t0:.0f} s)", flush=True)
     return row
+
+  def eval_runs(self) -> list[tuple[int, str]]:
+    """(mode, hint source) of each evaluation: the object mode once per ``eval_hints`` for
+    a contact student, every other mode (and object without hints) once."""
+    from supermimic.student.condition import OBJECT
+
+    out = []
+    for mode in self.eval_modes:
+      hints = self.cfg.eval_hints if mode == OBJECT and self.cfg.model.contact_limbs else ("none",)
+      out += [(mode, h) for h in hints]
+    return out
 
   # ---------------------------------------------------------------------- run
 
@@ -450,6 +490,8 @@ class DaggerRunner:
           "train/grad_norm": mean["grad_norm"],
           "train/action_teacher_MSE": mean["action_teacher_MSE"],
           "train/mean_HOI_reward": mean["mean_HOI_reward"],
+          **{f"train/{k}": mean[k] for k in PROPOSER_DASHBOARD if k in mean},
+          **{f"train/{k}": v for k, v in mean.items() if k.startswith("hint/")},
           "system/iteration_s": mean["time/collect_s"] + mean["time/update_s"],
           "system/GPU_MiB": _gpu_used_mib(self.device),
           **self._mode_metrics(),
@@ -476,7 +518,7 @@ class DaggerRunner:
 
       if self.evaluator is not None and self.iteration % cfg.eval_interval == 0:
         row = self.evaluate()
-        dash = {k: v for m in self.eval_modes for k, v in eval_dashboard(row, MODES[m]).items()}
+        dash = {k: v for m, hint in self.eval_runs() for k, v in eval_dashboard(row, eval_name(m, hint)).items()}
         wandb.log(dash, step=self.iteration)
         record({"kind": "eval", "train/iteration": self.iteration, **dash})
         eval_dir = log_dir / EVAL_CHECKPOINTS / f"iter_{self.iteration:06d}"

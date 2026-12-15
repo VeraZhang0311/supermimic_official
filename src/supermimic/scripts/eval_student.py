@@ -6,6 +6,9 @@
 One JSON line per evaluation: checkpoint, mode, repeat, the ``Eval/<mode>/all/...``
 scalars and per-clip verdicts / errors, as ``repeat_eval.py`` writes for the teacher.
 
+``--hints none,oracle,proposer`` plays a contact student's object mode once per hint
+source (``supermimic.student.evaluate``); lines carry ``hints``.
+
 ``--gate-max-holds N`` gates the planner's keyframes on completion
 (``supermimic.student.condition.KeyframeGate``; N = 0 only measures) and adds the
 ``gate`` settings and per-clip ``gate_*`` lists to each line.
@@ -50,7 +53,7 @@ def main() -> None:
   ap.add_argument("--teacher", required=True, help="teacher checkpoint directory")
   ap.add_argument("--repeats", type=int, default=8)
   ap.add_argument("--teacher-repeats", type=int, default=0)
-  ap.add_argument("--modes", default="vr3pt,planner,object", help="e.g. dense,vr3pt,planner for the 27k student")
+  ap.add_argument("--modes", default="vr3pt,object", help="e.g. vr3pt,planner,object for objgoal, dense,vr3pt,planner for the 27k student")
   ap.add_argument("--num-envs", type=int, default=128, help="training-env worlds (only for the teacher's context)")
   ap.add_argument("--out", required=True)
   ap.add_argument("--gate-max-holds", type=int, help="gate the planner's keyframes (0: only measure)")
@@ -59,12 +62,13 @@ def main() -> None:
   ap.add_argument("--gate-rewind-s", type=float, default=1.0)
   ap.add_argument("--init-noise-scale", type=float, default=0.0, help="flow init noise x N(0, I); 0 = deterministic")
   ap.add_argument("--denoise-steps", type=int, help="Euler steps of the flow sampler (default: the checkpoint's)")
+  ap.add_argument("--hints", default="none,oracle,proposer", help="object-mode hint sources of contact students")
   ap.add_argument("students", nargs="*")
   args = ap.parse_args()
 
   from supermimic.scripts.train_utils import setup_device
-  from supermimic.student.condition import MODES, KeyframeGate
-  from supermimic.student.dagger import DaggerCfg, DaggerRunner, load_student
+  from supermimic.student.condition import MODES, OBJECT, KeyframeGate
+  from supermimic.student.dagger import DaggerCfg, DaggerRunner, eval_name, load_student
   from supermimic.student.evaluate import summary
   from supermimic.student.teacher import TeacherCfg
 
@@ -91,18 +95,24 @@ def main() -> None:
     student = load_student(path, device)
     if args.denoise_steps:
       student.cfg.num_denoise_steps = args.denoise_steps
-    for mode in modes:
+    runs = [
+      (mode, hint)
+      for mode in modes
+      for hint in (args.hints.split(",") if mode == OBJECT and student.cfg.contact_limbs else ["none"])
+    ]
+    for mode, hint in runs:
+      name = eval_name(mode, hint)
       for rep in range(args.repeats):
         t0 = time.time()
-        row = ev.run_student(student, mode, gate, args.init_noise_scale)
-        rec = {"ckpt": path, "mode": MODES[mode], "rep": rep, "init_noise_scale": args.init_noise_scale}
+        row = ev.run_student(student, mode, gate, args.init_noise_scale, hints=hint)
+        rec = {"ckpt": path, "mode": MODES[mode], "hints": hint, "rep": rep, "init_noise_scale": args.init_noise_scale}
         rec["denoise_steps"] = student.cfg.num_denoise_steps
-        rec |= _record(row, MODES[mode])
+        rec |= _record(row, name)
         if gate is not None:
           rec["gate"] = vars(gate)
         with out.open("a") as f:
           f.write(json.dumps(rec) + "\n")
-        print(f"[REPEAT] {path} {summary(row, MODES[mode])} #{rep} ({time.time() - t0:.0f} s)", flush=True)
+        print(f"[REPEAT] {path} {summary(row, name)} #{rep} ({time.time() - t0:.0f} s)", flush=True)
 
 
 if __name__ == "__main__":

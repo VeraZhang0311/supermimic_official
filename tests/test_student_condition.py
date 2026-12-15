@@ -162,8 +162,8 @@ def test_point_sets_start_with_the_deterministic_fps(tmp_path):
 
 def test_mode_probabilities_cover_every_mode():
   assert MODES[OBJECT] == "object"
-  assert mode_probabilities(StudentInputsCfg()) == (0.0, 0.2, 0.4, 0.4)
-  assert trained_modes(StudentInputsCfg()) == [1, 2, 3]
+  assert mode_probabilities(StudentInputsCfg()) == (0.0, 0.1, 0.0, 0.9)  # the contact student's mix
+  assert trained_modes(StudentInputsCfg()) == [1, 3]
   # A saved three-mode config (the 27k student) reads as object 0.
   assert mode_probabilities(StudentInputsCfg(mode_probabilities=(0.4, 0.2, 0.4))) == (0.4, 0.2, 0.4, 0.0)
   for bad in ((0.5, -0.1, 0.6, 0.0), (0.0, 0.0, 0.0, 0.0), (0.2,) * 5):

@@ -6,6 +6,11 @@ are sampled on every hull face by area, those inside another hull are dropped,
 and ProtoMotions' deterministic farthest-point sampling keeps ``count`` of them.
 For augmentation ``library_shape_bank`` precomputes further sets per variant, each
 from another surface sample and a random FPS start.
+
+With ``normals=True`` every point also carries the outward unit normal of the hull
+face it was sampled on (columns 3:6); the points chosen are the same either way.
+FPS order matters to the student: the first ``m`` points of a set are themselves
+an ``m``-point farthest-point sample (patch centres, keypoints).
 """
 
 from __future__ import annotations
@@ -35,13 +40,18 @@ def _planes(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   return n, d
 
 
-def union_surface_points(hull_files: list[str], samples: int = 20000, seed: int = 0) -> np.ndarray:
+def union_surface_points(
+  hull_files: list[str], samples: int = 20000, seed: int = 0, normals: bool = False
+) -> np.ndarray:
+  """Area-weighted samples on the surface of the hulls' union, ``(M, 3)``; with
+  ``normals`` ``(M, 6)``, each point's hull-face outward normal in columns 3:6."""
   rng = np.random.default_rng(seed)
   hulls = [_hull(p) for p in hull_files]
   planes = [_planes(v, f) for v, f in hulls]
   tris = np.concatenate([v[f] for v, f in hulls])  # (T, 3, 3)
   owner = np.concatenate([np.full(len(f), i) for i, (_, f) in enumerate(hulls)])
-  area = 0.5 * np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1)
+  cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+  area = 0.5 * np.linalg.norm(cross, axis=1)
   pick = rng.choice(len(tris), samples, p=area / area.sum())
   r1, r2 = rng.random(samples), rng.random(samples)
   s = np.sqrt(r1)
@@ -51,25 +61,34 @@ def union_surface_points(hull_files: list[str], samples: int = 20000, seed: int 
   for i, (n, d) in enumerate(planes):
     inside = ((pts @ n.T - d) < -1e-4).all(1)
     inside_other |= inside & (owner[pick] != i)
-  return pts[~inside_other]
+  if not normals:
+    return pts[~inside_other]
+  centroid = np.stack([v.mean(0) for v, _ in hulls])[owner[pick]]
+  nrm = cross[pick] / np.linalg.norm(cross[pick], axis=1, keepdims=True)
+  outward = ((t[:, 0] - centroid) * nrm).sum(1) >= 0  # convex hull: the face points away from its centroid
+  nrm = np.where(outward[:, None], nrm, -nrm)
+  return np.concatenate([pts, nrm], axis=1)[~inside_other]
 
 
 def farthest_point_sample(points: torch.Tensor, count: int = 128, start: int | None = None) -> torch.Tensor:
   """ProtoMotions' deterministic FPS (``envs/hoi/object_observations.py``): it starts at the
   point farthest from the centroid, or with ``start`` at that index (modulo the number of
-  distinct points, in ``torch.unique`` order)."""
+  distinct points, in ``torch.unique`` order). Columns past the first three (normals) ride
+  along: distances use the positions only, and rows are sorted by position first, so the
+  points chosen do not depend on them."""
   points = torch.unique(points.float(), dim=0)
+  pos = points[:, :3]
   if len(points) < count:
     raise ValueError("FPS needs at least count distinct points")
   selected = torch.empty(count, dtype=torch.long)
   distance = torch.full((len(points),), float("inf"))
   if start is None:
-    nxt = (points - points.mean(0)).square().sum(-1).argmax()
+    nxt = (pos - pos.mean(0)).square().sum(-1).argmax()
   else:
     nxt = torch.tensor(int(start) % len(points))
   for i in range(count):
     selected[i] = nxt
-    distance = torch.minimum(distance, (points - points[nxt]).square().sum(-1))
+    distance = torch.minimum(distance, (pos - pos[nxt]).square().sum(-1))
     distance[selected[: i + 1]] = -1
     nxt = distance.argmax()
   return points[selected].clone()
@@ -80,19 +99,20 @@ def library_shape_points(library: str | Path, count: int = 128) -> torch.Tensor:
   return library_shape_bank(library, count, groups=1)[:, 0]
 
 
-def shape_point_sets(hull_files: list[str], count: int = 128, groups: int = 1) -> torch.Tensor:
-  """``(groups, count, 3)`` FPS point sets of one object. Set 0 is the deterministic one
-  (surface sample seed 0, FPS from the point farthest from the centroid); set g >= 1 takes
-  the surface sample of seed g and starts its FPS at a random point."""
+def shape_point_sets(hull_files: list[str], count: int = 128, groups: int = 1, normals: bool = False) -> torch.Tensor:
+  """``(groups, count, 3)`` (``normals``: ``(groups, count, 6)``) FPS point sets of one
+  object. Set 0 is the deterministic one (surface sample seed 0, FPS from the point
+  farthest from the centroid); set g >= 1 takes the surface sample of seed g and starts
+  its FPS at a random point."""
   sets = []
   for g in range(groups):
-    surface = torch.from_numpy(union_surface_points(list(hull_files), seed=g))
+    surface = torch.from_numpy(union_surface_points(list(hull_files), seed=g, normals=normals))
     start = None if g == 0 else int(np.random.default_rng(10_000 + g).integers(1 << 30))
     sets.append(farthest_point_sample(surface, count, start))
   return torch.stack(sets)
 
 
-def library_shape_bank(library: str | Path, count: int = 128, groups: int = 1) -> torch.Tensor:
-  """``(num_variants, groups, count, 3)``: ``shape_point_sets`` of every variant, in the
-  library's variant order."""
-  return torch.stack([shape_point_sets(list(v.hull_files), count, groups) for v in read_variants(library)])
+def library_shape_bank(library: str | Path, count: int = 128, groups: int = 1, normals: bool = False) -> torch.Tensor:
+  """``(num_variants, groups, count, 3 | 6)``: ``shape_point_sets`` of every variant, in
+  the library's variant order."""
+  return torch.stack([shape_point_sets(list(v.hull_files), count, groups, normals) for v in read_variants(library)])

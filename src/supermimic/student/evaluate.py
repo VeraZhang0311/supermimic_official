@@ -8,6 +8,11 @@ zero flow init noise, as ProtoMotions' keyframe evaluation does. The planner
 deadlines follow the training rule from a fixed seed. The same evaluator plays the
 teacher (``run_teacher``) to check the harness against its repeat evaluations.
 
+A contact student plays the object mode with ``hints`` from "none", "oracle", "mirror"
+(``StudentInputs``) or "proposer": at each hint decision its own proposer, from a
+hint-free pass, sets the hints (argmax); the row is named ``object_<hints>`` and adds
+``proposer_hint_rate`` (limb decisions that gave a hint).
+
 ``run_student(..., gate=KeyframeGate(...))`` gates the planner's keyframes on
 completion (``supermimic.student.condition.KeyframeGate``) and adds per clip
 ``gate_*`` fields and per group ``gate/*`` scalars (``summarize_gate``).
@@ -27,6 +32,7 @@ from supermimic.student.condition import (
   GATE_STATS,
   KEYFRAME_RULES,
   MODES,
+  OBJECT,
   KeyframeGate,
   StudentInputs,
   StudentInputsCfg,
@@ -68,12 +74,22 @@ class StudentEvaluator(HoiEvaluator):
 
   @torch.inference_mode()
   def run_student(
-    self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None, noise_scale: float = 0.0
+    self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None, noise_scale: float = 0.0,
+    hints: str = "none",
   ) -> dict:
     """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner, 3 object), the planner's
     keyframes gated on completion when ``gate`` is given, each action sampled from
-    ``noise_scale`` x N(0, I) flow init noise (0: the deterministic recipe)."""
+    ``noise_scale`` x N(0, I) flow init noise (0: the deterministic recipe), a contact
+    student's object mode with ``hints`` (module doc)."""
     import wandb
+
+    from supermimic.student import model as M
+
+    hinted = bool(student.cfg.contact_limbs) and mode == OBJECT
+    if hints != "none" and not hinted:
+      raise ValueError("hints need a contact student in object mode")
+    name = MODES[mode] if hints == "none" else f"{MODES[mode]}_{hints}"
+    source = None if not student.cfg.contact_limbs else ("external" if hints == "proposer" else hints)
 
     env, raw = self.env, self.env.unwrapped
     robot, obj = raw.scene["robot"], self.cmd.object
@@ -82,8 +98,10 @@ class StudentEvaluator(HoiEvaluator):
     student.eval()
     inputs = StudentInputs(
       raw, self.inputs_cfg, student.cfg, self.shape_points, seed=EVAL_SEED + mode, forced_mode=mode, all_visible=True,
-      gate=gate,
+      gate=gate, hints=source,
     )  # fmt: skip
+    decisions = torch.zeros((), device=raw.device)
+    given = torch.zeros((), device=raw.device)
     self.inputs = inputs  # read by recording subclasses (tools/hoi/render_student.py)
     env.reset()
     n = env.num_envs
@@ -101,7 +119,15 @@ class StudentEvaluator(HoiEvaluator):
     for _ in range(steps):
       if not bool(active.any()):
         break
-      action = student.act(inputs.observe(), noise_scale)
+      td = inputs.observe()
+      if hints == "proposer":
+        due = torch.nonzero(inputs.hint_due & active).flatten()
+        if len(due):
+          proposal = student.propose(td[due])
+          inputs.set_hints(td, due, proposal)
+          decisions += proposal[M.HINT_MASK].numel()
+          given += proposal[M.HINT_MASK].sum()
+      action = student.act(td, noise_scale)
       _, _, dones, _ = env.step(action)
       finite = torch.isfinite(robot.data.root_link_pos_w).all(-1) & torch.isfinite(obj.data.root_link_pos_w).all(-1)
       if "nonfinite_state" in tm.active_terms:
@@ -116,14 +142,17 @@ class StudentEvaluator(HoiEvaluator):
       active &= valid
     student.train(was_training)
     if gate is None:
-      return _rename(self._report(rec, diverged.cpu().numpy(), wandb), MODES[mode])
+      row = _rename(self._report(rec, diverged.cpu().numpy(), wandb), name)
+      if hints == "proposer":
+        row[f"Eval/{name}/all/proposer_hint_rate"] = float(given / decisions.clamp(min=1))
+      return row
     for k in GATE_STATS:  # worlds still playing when the step budget ran out
       stats[k] = torch.where(active, inputs.gate_state.stats[k], stats[k])
     scored = torch.stack(rec["valid"]).sum(0).cpu().numpy()
     extra = _gate_fields({k: v.cpu().numpy() for k, v in stats.items()}, scored, self.clip_frames - self.start_frame)
     row = self._report(rec, diverged.cpu().numpy(), wandb, extra)
     row |= {f"Eval/{k}": v for k, v in summarize_gate(self.last_clips).items()}
-    return _rename(row, MODES[mode])
+    return _rename(row, name)
 
   @staticmethod
   def _diagnostics() -> tuple[str, ...]:
