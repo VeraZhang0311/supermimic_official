@@ -42,6 +42,26 @@ the points itself, x = R p + t with (R, t) a pose9 in the torso heading frame:
               like the patches) and its normal, a limb embedding, the onset time bin
               and the hint's age; a limb without a hint is padded out
 
+With ``object_repr = "depth"`` (the deployable student) the object is what the head camera
+sees (``perception``), nothing privileged; the planner tokens (root waypoints, object
+keyframes) and the sensed pose history are not built:
+
+  patches     ``object_patches`` tokens from the newest camera frame (``cloud_points``
+              points in the torso heading frame, a mask): the first points (an FPS of
+              their own) are the patch centres, each with its ``patch_neighbors`` nearest
+              valid points; a small PointNet on the offsets from the centre (no normals),
+              with the centre's position and the frame's age; a patch whose centre is
+              not a point is padded out
+  history     one token per earlier frame (``cloud_history_frames`` x
+              ``cloud_history_points``, newest first, the newest one included): a set
+              encoder over the points' positions with the frame's centroid, at the
+              frame's age; frames not there are padded out
+  goals       one token per goal slot, at its time ahead: the goal cloud
+              (``goal.GoalClouds``), where the ``goal_points`` points of a snapshot should
+              end up, with where they were in it: a set encoder over both, each about its
+              own mean, with the goal's mean and its displacement. A goal without an
+              orientation has all its points in one place
+
 Nothing in the tokens refers to the object's body frame, so relabelling it (p -> Q^T p,
 R -> R Q) leaves the network's output unchanged. The contact proposer reads the
 current proprio token of a hint-free pass: per limb the onset time bin or none
@@ -95,6 +115,15 @@ HINT_AGE = "hint_age"  # [B, L] seconds since the hint was decided
 HINT_MASK = "hint_mask"  # [B, L]
 LABEL_BIN = "contact_label_bin"  # [B, L] long, the onset bin now; contact_bins = none ahead
 LABEL_POINT = "contact_label_point"  # [B, L, 3] where that contact is, object body frame
+CLOUD = "object_cloud"  # [B, P, 3] newest camera frame, torso heading frame (depth)
+CLOUD_MASK = "object_cloud_mask"  # [B, P] 1 = a point
+CLOUD_AGE = "object_cloud_age"  # [B, 1] seconds since the frame was taken
+CLOUD_HISTORY = "object_cloud_history"  # [B, F, Q, 3] the F newest frames, newest first
+CLOUD_HISTORY_MASK = "object_cloud_history_mask"  # [B, F, Q]
+CLOUD_HISTORY_AGE = "object_cloud_history_age"  # [B, F]
+GOAL_CLOUD = "object_goal_cloud"  # [B, G, Q, 3] where the snapshot's points should be, torso heading frame (depth)
+GOAL_SOURCE = "object_goal_source"  # [B, Q, 3] where they were in the snapshot
+GOAL_CLOUD_MASK = "object_goal_cloud_mask"  # [B, Q] 1 = a point
 INIT_NOISE = "init_noise"  # [B, action_dim] optional sampler start
 EXPERT_ACTION = "expert_action"  # [B, action_dim] teacher label (replay only)
 
@@ -135,6 +164,12 @@ class StudentModelCfg:
   object_patches: int = 32
   patch_neighbors: int = 8
   object_keypoints: int = 8
+  cloud_points: int = 128
+  """Depth: points of the newest camera frame (``DepthCfg.cloud_points``)."""
+  cloud_history_frames: int = 6
+  cloud_history_points: int = 32
+  goal_points: int = 32
+  """Depth: points of the goal cloud (``DepthCfg.goal_points``)."""
   contact_limbs: int = 0
   """Contact hint tokens and the proposer (points only): 4 = ``LIMBS``; 0 = none."""
   contact_bins: int = len(CONTACT_BIN_EDGES)
@@ -158,6 +193,10 @@ class StudentModelCfg:
   @property
   def points(self) -> bool:
     return self.object_repr == "points"
+
+  @property
+  def depth(self) -> bool:
+    return self.object_repr == "depth"
 
   @property
   def point_dim(self) -> int:
@@ -290,6 +329,7 @@ GROUP_PREFIXES: dict[str, tuple[str, ...]] = {
   "object": (
     "object_pose_encoder.", "object_type_embeddings", "object_point_mlp.", "object_shape_projection.",
     "patch_point_mlp.", "patch_projection.", "keypoint_mlp.", "keypoint_projection.",
+    "cloud_history_", "goal_point_mlp.", "goal_projection.",
   ),
   "contact": ("hint_", "limb_", "proposer_"),
   "condition_time": ("cond_time_mlp.",),
@@ -321,8 +361,12 @@ class FlowStudent(nn.Module):
     self.slot_embed = nn.Parameter(torch.zeros(1, 1, d))
     self.root_waypoint_encoder = _mlp(4, d)
     self.root_waypoint_embedding = nn.Parameter(torch.zeros(1, d))
-    if cfg.object_repr not in ("pose", "points"):
-      raise ValueError("object_repr must be 'pose' or 'points'")
+    if cfg.object_repr not in ("pose", "points", "depth"):
+      raise ValueError("object_repr must be 'pose', 'points' or 'depth'")
+    if cfg.depth and (cfg.use_shape or cfg.contact_limbs or cfg.keyframe_history or not cfg.object_goal_steps):
+      raise ValueError("depth students have goals and no mesh points, hints or planner keyframes")
+    if cfg.depth and not cfg.object_patches <= cfg.cloud_points >= max(cfg.cloud_history_points, cfg.patch_neighbors):
+      raise ValueError("patches, neighbours and history points must fit the camera frame")
     if cfg.points and not cfg.use_shape:
       raise ValueError("object_repr 'points' needs the surface points (use_shape)")
     if cfg.contact_limbs and not (cfg.points and cfg.object_goal_steps):
@@ -331,7 +375,14 @@ class FlowStudent(nn.Module):
       raise ValueError("keypoints, patches and neighbours must fit the point set")
     # history, keyframe, shape (, goal trajectory)
     self.object_type_embeddings = nn.Parameter(torch.zeros(4 if cfg.object_goal_steps else 3, d))
-    if not cfg.points:
+    if cfg.depth:
+      self.patch_point_mlp = nn.Sequential(nn.Linear(3, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU())
+      self.patch_projection = _mlp(128 + 3, d)
+      self.cloud_history_mlp = nn.Sequential(nn.Linear(3, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU())
+      self.cloud_history_projection = _mlp(128 + 3, d)
+      self.goal_point_mlp = nn.Sequential(nn.Linear(6, 64), nn.SiLU(), nn.Linear(64, 128), nn.SiLU())
+      self.goal_projection = _mlp(128 + 6, d)
+    elif not cfg.points:
       self.object_pose_encoder = _mlp(9, d)
       if cfg.use_shape:
         self.object_point_mlp = nn.Sequential(
@@ -373,6 +424,10 @@ class FlowStudent(nn.Module):
 
   @property
   def in_keys(self) -> list[str]:
+    if self.cfg.depth:
+      return [PROPRIO, DENSE, DENSE_MASK, CART, CART_MASK, COND_TIMES, CLOUD, CLOUD_MASK, CLOUD_AGE, CLOUD_HISTORY,
+              CLOUD_HISTORY_MASK, CLOUD_HISTORY_AGE, GOAL_CLOUD, GOAL_SOURCE, GOAL_CLOUD_MASK, OBJECT_GOAL_TIMES,
+              OBJECT_GOAL_MASK]  # fmt: skip
     keys = [PROPRIO, DENSE, DENSE_MASK, CART, CART_MASK, COND_TIMES, WAYPOINTS, WAYPOINT_TIMES, WAYPOINT_MASK,
             OBJECT_HISTORY, KEYFRAME_OBJECT, KEYFRAME_OBJECT_MASK, KEYFRAME_TIME]  # fmt: skip
     if self.cfg.keyframe_history:
@@ -452,6 +507,8 @@ class FlowStudent(nn.Module):
     slot_t = torch.gather(t_emb, 1, (sel // nb).unsqueeze(-1).expand(-1, -1, t_emb.shape[-1]))
     tokens.append(self.slot_tokenizer(slot_payload) + self.body_embed(sel % nb) + slot_t + self.slot_embed)
     pads.append(~sel_visible)
+    if cfg.depth:
+      return self._encode_depth(td, tokens, pads, current)
 
     # Root waypoints (planner): slot 0 ahead, slots 1..H past keyframes.
     w = cfg.num_waypoints
@@ -535,6 +592,80 @@ class FlowStudent(nn.Module):
     if patch_at is not None:
       aux["patches"] = out[:, patch_at : patch_at + cfg.object_patches]
     return out[:, current], aux
+
+  def _encode_depth(
+    self, td: TensorDict, tokens: list[torch.Tensor], pads: list[torch.Tensor], current: int
+  ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """The depth student's object tokens (module doc) after the robot's; the aux dict is empty."""
+    cfg = self.cfg
+    b = tokens[0].shape[0]
+    c, f, q = cfg.object_patches, cfg.cloud_history_frames, cfg.cloud_history_points
+    cloud = td[CLOUD].float().view(b, cfg.cloud_points, 3)
+    mask = td[CLOUD_MASK].float().view(b, cfg.cloud_points) > 0.5
+    patch = self._cloud_patches(cloud, mask)
+    centre_ok = mask[:, :c]
+    age = td[CLOUD_AGE].float().view(b, 1).expand(b, c)
+    tokens.append((patch + self.object_type_embeddings[2] + self._time_tokens(-age)).masked_fill(~centre_ok[..., None], 0.0))
+    pads.append(~centre_ok)
+
+    frames = td[CLOUD_HISTORY].float().view(b, f, q, 3)
+    fmask = td[CLOUD_HISTORY_MASK].float().view(b, f, q) > 0.5
+    there = fmask.any(-1)
+    with full_precision(frames):
+      w = fmask.float().unsqueeze(-1)
+      centroid = (frames * w).sum(2) / w.sum(2).clamp_min(1.0)
+    feat = self.cloud_history_mlp(frames).masked_fill(~fmask[..., None], -1e4).amax(2)
+    feat = feat.masked_fill(~there[..., None], 0.0)
+    ages = td[CLOUD_HISTORY_AGE].float().view(b, f).masked_fill(~there, 0.0)
+    token = self.cloud_history_projection(torch.cat([feat, centroid], -1)) + self.object_type_embeddings[0]
+    tokens.append((token + self._time_tokens(-ages)).masked_fill(~there[..., None], 0.0))
+    pads.append(~there)
+
+    g = cfg.object_goal_steps
+    visible = td[OBJECT_GOAL_MASK].float().view(b, g) > 0.5
+    ahead = td[OBJECT_GOAL_TIMES].float().view(b, g).masked_fill(~visible, 0.0)
+    token = self._goal_tokens(td, visible) + self.object_type_embeddings[3] + self._time_tokens(ahead)
+    tokens.append(token.masked_fill(~visible.unsqueeze(-1), 0.0))
+    pads.append(~visible)
+
+    out = self.cond_encoder(torch.cat(tokens, dim=1), src_key_padding_mask=torch.cat(pads, dim=1))
+    return out[:, current], {}
+
+  def _goal_tokens(self, td: TensorDict, visible: torch.Tensor) -> torch.Tensor:
+    """One token (B, G, d) per goal cloud, before the type and time embeddings."""
+    b, g, q = *visible.shape, self.cfg.goal_points
+    goal = td[GOAL_CLOUD].float().view(b, g, q, 3)
+    source = td[GOAL_SOURCE].float().view(b, 1, q, 3)
+    ok = (td[GOAL_CLOUD_MASK].float().view(b, 1, q) > 0.5) & visible.unsqueeze(-1)  # (B, G, Q)
+    with full_precision(goal):
+      w = ok.float().unsqueeze(-1)
+      n = w.sum(2, keepdim=True).clamp_min(1.0)
+      goal, source = goal * w, source * w
+      goal_mean, source_mean = goal.sum(2, keepdim=True) / n, source.sum(2, keepdim=True) / n
+      feat = torch.cat([goal - goal_mean, source - source_mean], -1) * w
+      where = torch.cat([goal_mean, goal_mean - source_mean], -1)[:, :, 0]
+    pooled = self.goal_point_mlp(feat).masked_fill(~ok[..., None], -1e4).amax(2)
+    pooled = pooled.masked_fill(~ok.any(-1, keepdim=True), 0.0)
+    return self.goal_projection(torch.cat([pooled, where], -1))
+
+  def _cloud_patches(self, cloud: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Patch tokens (B, C, d) of a camera frame (B, P, 3) with its mask (B, P): around the
+    first C points, each with its ``patch_neighbors`` nearest valid points (the centre
+    itself among them; a missing neighbour is left out of the max)."""
+    cfg = self.cfg
+    c, k = cfg.object_patches, cfg.patch_neighbors
+    b = cloud.shape[0]
+    with full_precision(cloud):
+      cloud = cloud.float()
+      dist = torch.cdist(cloud[:, :c], cloud).masked_fill(~mask[:, None], torch.inf)  # (B, C, P)
+      near_d, near = dist.topk(k, dim=-1, largest=False)
+      ok = torch.isfinite(near_d)
+      centre = cloud[:, :c]
+      offset = torch.gather(cloud, 1, near.reshape(b, c * k, 1).expand(-1, -1, 3)).view(b, c, k, 3) - centre[:, :, None]
+      offset = offset.masked_fill(~ok[..., None], 0.0)
+    pooled = self.patch_point_mlp(offset).masked_fill(~ok[..., None], -1e4).amax(dim=2)
+    pooled = pooled.masked_fill(~ok.any(-1, keepdim=True), 0.0)
+    return self.patch_projection(torch.cat([pooled, centre], dim=-1))
 
   def _keypoint_tokens(self, pose: torch.Tensor, keypoints: torch.Tensor, now: torch.Tensor) -> torch.Tensor:
     """One token per pose9 (B, T, 9): the keypoints moved there, with their offsets from

@@ -93,6 +93,20 @@ def test_union_surface_drops_points_inside_other_hulls(tmp_path):
   assert fps.shape == (32, 3) and torch.equal(fps, farthest_point_sample(torch.from_numpy(pts), 32))
 
 
+def test_outer_surface_has_no_seams_between_hulls(tmp_path):
+  # Two cubes that share a face: it is inside the object, and the plain sampler keeps it.
+  a, b = tmp_path / "a.obj", tmp_path / "b.obj"
+  _write_cube(a, (0.0, 0.0, 0.0), 0.5)
+  _write_cube(b, (1.0, 0.0, 0.0), 0.5)
+  files = [str(a), str(b)]
+  on_seam = lambda p: (np.abs(p[:, 0] - 0.5) < 1e-6) & (np.abs(p[:, 1:3]) < 0.49).all(1)  # noqa: E731
+  plain, outer = union_surface_points(files, samples=6000), union_surface_points(files, samples=6000, outer=True)
+  assert on_seam(plain).mean() > 0.1 and not on_seam(outer).any()
+  assert len(outer) > 0.99 * (~on_seam(plain)).sum()  # nothing else goes
+  with_normals = union_surface_points(files, samples=6000, normals=True, outer=True)
+  np.testing.assert_array_equal(with_normals[:, :3], outer)
+
+
 def test_gate_holds_a_missed_keyframe_until_its_holds_run_out():
   g = GateState(3, max_holds=2, device="cpu")
   ids = torch.tensor([0, 1, 2])
@@ -162,7 +176,7 @@ def test_point_sets_start_with_the_deterministic_fps(tmp_path):
 
 def test_mode_probabilities_cover_every_mode():
   assert MODES[OBJECT] == "object"
-  assert mode_probabilities(StudentInputsCfg()) == (0.0, 0.1, 0.0, 0.9)  # the contact student's mix
+  assert mode_probabilities(StudentInputsCfg()) == (0.0, 0.2, 0.0, 0.8)  # the depth student's mix
   assert trained_modes(StudentInputsCfg()) == [1, 3]
   # A saved three-mode config (the 27k student) reads as object 0.
   assert mode_probabilities(StudentInputsCfg(mode_probabilities=(0.4, 0.2, 0.4))) == (0.4, 0.2, 0.4, 0.0)

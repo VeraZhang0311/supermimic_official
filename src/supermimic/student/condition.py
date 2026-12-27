@@ -51,6 +51,22 @@ as origin. In training (``noise``) each episode also takes one of the variant's
 ``shape_groups`` precomputed FPS point sets at random and adds per-point uniform
 noise of ``shape_noise`` m; evaluation uses set 0 (the deterministic FPS) clean.
 
+Depth students (``object_repr = "depth"``, the deployable student of 2026-12-22): no
+object pose, mesh point set or hint. The object enters as the head camera sees it
+(``perception.HeadCamera``: visible surface points, noise, 30 Hz frames, latency), the
+newest frame and the few before it, all moved into the current torso heading frame by
+the robot's own motion. The object mode's goal is a cloud (``goal.GoalClouds``,
+2026-12-27): a snapshot of the object points seen when the goal is issued and where
+those points should end up, both fixed in the odometry frame, no object tracking. Per
+episode the goal is, with ``sparse_goal_probability``, sparse: one goal in slot 0 with
+its remaining time, the clip's last frame with ``final_goal_probability``, else
+``sparse_goal_s`` ahead, and the next goal (with a new snapshot) when it is reached; or
+dense (training aid): the one snapshot of the episode's start at the
+``object_goal_frames`` as before. With ``goal_orientation_probability`` per episode the
+goal has the reference orientation, else the cloud is a single place. In training every
+goal carries the upper system's error (``DepthCfg.goal_shift``, ``goal_turn``). Modes
+dense / vr3pt / object (planner has no depth form).
+
 Frames: at a decision, ``cmd.time_steps`` is the reference frame the next state
 is scored against (mjlab advances it right after writing a reset state), so the
 current state belongs to frame ``time_steps - 1`` and slot ``s`` reads frame
@@ -78,16 +94,22 @@ from tensordict import TensorDict
 from supermimic.hoi.physics_hw3 import MID360
 from supermimic.student import model as M
 from supermimic.student.contact import MIRROR, ContactLabelCfg, library_contact_labels
+from supermimic.student.goal import GoalClouds
+from supermimic.student.perception import DepthCfg, HeadCamera
 
 if TYPE_CHECKING:
+  from collections.abc import Callable
+
   from mjlab.envs import ManagerBasedRlEnv
 
 MODES = ("dense", "vr3pt", "planner", "object")
 DENSE, VR3PT, PLANNER, OBJECT = range(4)
-MODE_PROBABILITIES = (0.0, 0.10, 0.0, 0.90)  # the user's contact-student mix (2026-12-15); objgoal 0 / 0.2 / 0.4 / 0.4
+MODE_PROBABILITIES = (0.0, 0.20, 0.0, 0.80)  # the depth student (user, 2026-12-22); contact 0 / 0.1 / 0 / 0.9, objgoal 0 / 0.2 / 0.4 / 0.4
 HINT_LEVELS = (0.0, 0.5, 1.0)
 HINT_LEVEL_PROBABILITIES = (0.4, 0.2, 0.4)  # hint-free / half / all (blueprint v2, 2026-12-15)
 HINT_SOURCES = ("none", "oracle", "mirror", "external")
+GOAL_STYLES = ("dense", "sparse", "final")
+"""Object goals of depth students; "final" (evaluation): one goal, the clip's last frame."""
 STANDARD_STEPS = (1, 2, 5, 7, 12, 18, 25)
 OBJECT_GOAL_FRAMES = (1, 5, 10, 15, 25, 40, 50, 75, 100, 150)  # 0.02 ... 3 s at 50 Hz (user, 2026-12-09)
 SHAPE_GROUPS = 32  # precomputed FPS point sets per object variant
@@ -139,6 +161,21 @@ class StudentInputsCfg:
   hint_jitter_probability: float = 0.3
   hint_jitter_m: float = 0.03
   contact: ContactLabelCfg = field(default_factory=ContactLabelCfg)
+  depth: DepthCfg = field(default_factory=DepthCfg)
+  """The head camera and the goal noise of depth students."""
+  sparse_goal_probability: float = 0.7
+  """Depth students' object-mode episodes with one countdown goal instead of the dense ten."""
+  final_goal_probability: float = 0.5
+  """Sparse goals at the clip's last frame, however far; the others ``sparse_goal_s`` ahead."""
+  sparse_goal_s: tuple[float, float] = (1.0, 3.0)
+  goal_orientation_probability: float = 0.5
+  """Depth students' object-mode episodes whose goals show the orientation."""
+
+  def __post_init__(self):  # a saved config (asdict) gives the nested ones as dicts
+    if isinstance(self.contact, dict):
+      self.contact = ContactLabelCfg(**self.contact)
+    if isinstance(self.depth, dict):
+      self.depth = DepthCfg(**{k: tuple(v) if isinstance(v, list) else v for k, v in self.depth.items()})
 
 
 def mode_probabilities(cfg: StudentInputsCfg) -> tuple[float, ...]:
@@ -304,7 +341,11 @@ class StudentInputs:
   ``observe()`` is called once per control step, before the action. Worlds whose
   episode just started (``episode_length_buf == 0``) draw a new mode first.
   ``forced_mode``, ``all_visible`` and ``gate`` serve the evaluation (clean inputs,
-  every planner part visible with rotation, keyframes gated on completion).
+  every planner part visible with rotation, keyframes gated on completion);
+  ``goal_style`` (``GOAL_STYLES``), ``goal_oriented`` and ``goal_turn`` (rad, an extra turn
+  of the goals about the vertical) fix depth students' object goals. ``shape_points``
+  is the bank of point sets (depth: the camera's candidate points, one set per variant);
+  ``ray_fn`` replaces the camera's ray casting (tests).
   """
 
   def __init__(
@@ -318,6 +359,10 @@ class StudentInputs:
     all_visible: bool = False,
     gate: KeyframeGate | None = None,
     hints: str | None = None,
+    goal_style: str | None = None,
+    goal_oriented: bool | None = None,
+    goal_turn: float = 0.0,
+    ray_fn: Callable | None = None,
   ):
     if cfg.keyframe_rule not in KEYFRAME_RULES:
       raise ValueError(f"keyframe_rule must be one of {sorted(KEYFRAME_RULES)}")
@@ -364,6 +409,19 @@ class StudentInputs:
       raise ValueError("object mode needs a model with object goal tokens (object_goal_steps)")
     self.goal_frames = torch.tensor(cfg.object_goal_frames, dtype=torch.long, device=self.device)
     self.forced_mode, self.all_visible = forced_mode, all_visible
+    self.depth = model_cfg.depth
+    if self.depth:
+      planner = forced_mode == PLANNER if forced_mode is not None else self.probabilities[PLANNER] > 0
+      if planner or model_cfg.contact_limbs:
+        raise ValueError("depth students have no planner mode and no contact hints")
+      if model_cfg.goal_points != cfg.depth.goal_points:
+        raise ValueError(f"the model reads {model_cfg.goal_points} goal points, the inputs give {cfg.depth.goal_points}")
+      self.camera = HeadCamera(env, cfg.depth, self.shape_bank[:, 0], cfg.noise, seed + 1, ray_fn)
+      self.goals = GoalClouds(self.n, cfg.depth.goal_points, self.device)
+    if goal_style is not None and goal_style not in GOAL_STYLES:
+      raise ValueError(f"goal_style must be one of {GOAL_STYLES}")
+    self.goal_style, self.goal_oriented, self.goal_turn = goal_style, goal_oriented, goal_turn
+    self._goal_stats: dict[str, torch.Tensor] = {}
     self.gen = torch.Generator(device=self.device).manual_seed(seed)
     if hints is not None and hints not in HINT_SOURCES:
       raise ValueError(f"hints must be one of {HINT_SOURCES}")
@@ -395,7 +453,9 @@ class StudentInputs:
     self.object_world = torch.zeros(n, model_cfg.object_history_steps, 7, device=dev)
     self.object_world[..., 3] = 1.0
     self.shape_group = torch.zeros(n, dtype=torch.long, device=dev)
-    self.shape_offset = torch.zeros(n, *self.shape_bank.shape[2:], device=dev)
+    self.shape_offset = torch.zeros(n, *(self.shape_bank.shape[2:] if not self.depth else (1, 3)), device=dev)
+    self.goal_sparse = torch.zeros(n, dtype=torch.bool, device=dev)
+    self.goal_deadline = torch.zeros(n, dtype=torch.long, device=dev)  # global frame
     self.mode_draws = torch.zeros(len(MODES), dtype=torch.long, device=dev)
     nl = model_cfg.contact_limbs
     self.hint_level = torch.zeros(n, device=dev)
@@ -429,8 +489,18 @@ class StudentInputs:
         [_uniform((m, 3), OBJECT_NOISE["episode_pos"], gen, dev), _uniform((m, 3), OBJECT_NOISE["episode_rot"], gen, dev)],
         dim=-1,
       )
-      self.shape_group[ids] = torch.randint(self.shape_bank.shape[1], (m,), generator=gen, device=dev)
-      self.shape_offset[ids] = position_noise((m, *self.shape_offset.shape[1:]), self.cfg.shape_noise, gen, dev)
+      if not self.depth:
+        self.shape_group[ids] = torch.randint(self.shape_bank.shape[1], (m,), generator=gen, device=dev)
+        self.shape_offset[ids] = position_noise((m, *self.shape_offset.shape[1:]), self.cfg.shape_noise, gen, dev)
+    if self.depth:
+      share = lambda p: torch.rand(m, generator=gen, device=dev) < p  # noqa: E731
+      sparse, oriented = share(self.cfg.sparse_goal_probability), share(self.cfg.goal_orientation_probability)
+      if self.goal_style is not None:
+        sparse[:] = self.goal_style != "dense"
+      if self.goal_oriented is not None:
+        oriented[:] = self.goal_oriented
+      self.goal_sparse[ids], self.goals.oriented[ids] = sparse, oriented
+      self.goal_deadline[ids] = self._draw_goal_deadline(ids, t, clip_last)
     if self.contact is not None:
       if self.hints is None:
         probs = torch.tensor(self.cfg.hint_level_probabilities, dtype=torch.float32, device=dev)
@@ -455,6 +525,15 @@ class StudentInputs:
     hi = torch.where(slow, slow_range[1], fast_range[1])
     frames = torch.round((lo + (hi - lo) * u) / self.dt).long()
     return torch.minimum(t[ids] + frames, clip_last[ids])
+
+  def _draw_goal_deadline(self, ids: torch.Tensor, t: torch.Tensor, clip_last: torch.Tensor) -> torch.Tensor:
+    if self.goal_style == "final":
+      return clip_last[ids]
+    lo, hi = self.cfg.sparse_goal_s
+    u = torch.rand(len(ids), generator=self.gen, device=self.device)
+    frames = torch.round((lo + (hi - lo) * u) / self.dt).long()
+    final = torch.rand(len(ids), generator=self.gen, device=self.device) < self.cfg.final_goal_probability
+    return torch.where(final, clip_last[ids], torch.minimum(t[ids] + frames, clip_last[ids]))
 
   def _advance(self, t: torch.Tensor, clip_last: torch.Tensor) -> None:
     """Planner worlds past their deadline draw the next one; a replaced keyframe
@@ -706,6 +785,19 @@ class StudentInputs:
         cart_mask[:, 1 : 1 + h, body, 0] = torch.maximum(cart_mask[:, 1 : 1 + h, body, 0], hands[:, None] * past)
         cart_mask[:, 1 : 1 + h, body, 1] = torch.maximum(cart_mask[:, 1 : 1 + h, body, 1], rot[:, None] * past)
 
+    if self.depth:
+      obs = {
+        M.PROPRIO: self._record_proprio(fresh),
+        M.DENSE: dense,
+        M.DENSE_MASK: dense_mask,
+        M.CART: cart,
+        M.CART_MASK: cart_mask,
+        M.COND_TIMES: times,
+        M.MODE: self.mode.clone(),
+      }
+      obs.update(self._depth_inputs(t, clip_last, fresh, torso_pos, torso_quat, hinv))
+      return TensorDict(obs, batch_size=[n], device=dev)
+
     # Root waypoints: slot 0 the deadline, slots 1..H the past keyframes (pelvis = body 0).
     w = mcfg.num_waypoints
     roots = root_payload(hinv, torso_pos, body_pos[:, : 1 + h, 0], body_quat[:, : 1 + h, 0])
@@ -755,6 +847,97 @@ class StudentInputs:
     if self.contact is not None:
       obs.update(self._hints(t, obs[M.SHAPE]))
     return TensorDict(obs, batch_size=[n], device=dev)
+
+  def _depth_inputs(
+    self, t: torch.Tensor, clip_last: torch.Tensor, fresh: torch.Tensor, torso_pos: torch.Tensor,
+    torso_quat: torch.Tensor, hinv: torch.Tensor,
+  ) -> dict[str, torch.Tensor]:
+    """The camera's frames and the object goals (module doc)."""
+    n, dev = self.n, self.device
+    step = self.env.episode_length_buf
+    origins = self.env.scene.env_origins
+    turn = heading(torso_quat)
+    self.camera.capture(fresh, step)
+    cam = self.camera.observe(step, torso_pos + origins, turn)
+
+    # Sparse goals: the countdown goal reached draws the next one (none past the clip end).
+    due = self.goal_sparse & (self.goal_deadline <= t) & (self.goal_deadline < clip_last)
+    ids = torch.nonzero(due).flatten()
+    if len(ids):
+      self.goal_deadline[ids] = self._draw_goal_deadline(ids, t, clip_last)
+    self._issue_goals(due | fresh, cam.pop("newest_age"), cam.pop("newest_pose"), cam, torso_pos, turn)
+
+    g = len(self.goal_frames)
+    dense_frames = torch.minimum(t[:, None] + self.goal_frames, clip_last[:, None])
+    sparse = self.goal_sparse[:, None]
+    frames = torch.where(sparse, self.goal_deadline[:, None].expand(n, g), dense_frames)
+    first = torch.arange(g, device=dev) == 0
+    remaining = (self.goal_deadline - t).clamp(min=0).float() * self.dt
+    times = torch.where(sparse, torch.where(first, remaining[:, None], 0.0), self.goal_frames.float() * self.dt)
+    shown = (self.mode == OBJECT)[:, None] & (~sparse | first)
+
+    centre = self.camera.centre[self.cmd.world_variant]
+    goal = self.goals.place(self.lib.object_pos_w[frames], self.lib.object_quat_w[frames], centre)
+    valid = self.goals.valid & (self.mode == OBJECT)[:, None]
+    here = local_points(hinv, torso_pos, goal) * (shown[..., None] & valid[:, None])[..., None]
+    source = local_points(hinv, torso_pos, self.goals.points) * valid[..., None]
+    self._count_goals(remaining)
+    return {
+      **cam,
+      M.GOAL_CLOUD: here,
+      M.GOAL_SOURCE: source,
+      M.GOAL_CLOUD_MASK: valid.float(),
+      M.OBJECT_GOAL_TIMES: times * shown,
+      M.OBJECT_GOAL_MASK: shown.float(),
+    }
+
+  def _issue_goals(
+    self, new: torch.Tensor, age: torch.Tensor, pose: torch.Tensor, cam: dict[str, torch.Tensor],
+    torso_pos: torch.Tensor, turn: torch.Tensor,
+  ) -> None:
+    """Snapshots for the worlds with a ``new`` goal (and a new error of the upper system),
+    and for those whose goal still waits for a first camera frame. ``age`` and ``pose``:
+    of the newest frame of ``cam``, which is in the torso heading frame (``torso_pos``
+    env-local, ``turn``)."""
+    dc, gen, dev, q = self.cfg.depth, self.gen, self.device, self.cfg.depth.goal_points
+    ids = torch.nonzero(new).flatten()
+    if len(ids):
+      self.goals.turn[ids] = self.goal_turn
+      if self.cfg.noise:
+        self.goals.shift[ids] = _uniform((len(ids), 3), dc.goal_shift, gen, dev)
+        self.goals.turn[ids] += _uniform((len(ids),), dc.goal_turn, gen, dev)
+    there = torch.isfinite(age)
+    ids = torch.nonzero(new | (there & ~self.goals.seen)).flatten()
+    if len(ids) == 0:
+      return
+    origins, obj = self.env.scene.env_origins[ids], self.cmd.object.data
+    local = cam[M.CLOUD][ids, :q]
+    points = torso_pos[ids, None] + quat_apply(_expand(turn[ids], local), local)
+    valid = (cam[M.CLOUD_MASK][ids, :q] > 0.5) & there[ids, None]
+    self.goals.issue(
+      ids, points, valid, pose[ids, :3] - origins, pose[ids, 3:], obj.root_link_pos_w[ids] - origins,
+      obj.root_link_quat_w[ids], self.camera.centre[self.cmd.world_variant[ids]],
+    )  # fmt: skip
+
+  def _count_goals(self, remaining: torch.Tensor) -> None:
+    on = self.mode == OBJECT
+    for key, value in (
+      ("object", on), ("seen", on & self.goals.seen), ("oriented", on & self.goals.oriented & self.goals.seen),
+      ("sparse", on & self.goal_sparse), ("left", remaining * (on & self.goal_sparse)),
+    ):  # fmt: skip
+      self._goal_stats[key] = self._goal_stats.get(key, torch.zeros((), device=self.device)) + value.sum().float()
+
+  def pop_goal_stats(self) -> dict[str, float]:
+    """Shares of the object-mode observations since the last call: goals from a camera frame,
+    with an orientation to read, sparse; and the mean time left of the sparse ones (s)."""
+    s, self._goal_stats = {k: float(v) for k, v in self._goal_stats.items()}, {}
+    n = max(s.get("object", 0.0), 1.0)
+    return {
+      "goal/seen_share": s.get("seen", 0.0) / n,
+      "goal/oriented_share": s.get("oriented", 0.0) / n,
+      "goal/sparse_share": s.get("sparse", 0.0) / n,
+      "goal/time_left_s": s.get("left", 0.0) / max(s.get("sparse", 0.0), 1.0),
+    }
 
 
 # ----------------------------------------------------------------- replay storage

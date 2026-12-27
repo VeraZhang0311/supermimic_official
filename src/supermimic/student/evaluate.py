@@ -13,6 +13,22 @@ A contact student plays the object mode with ``hints`` from "none", "oracle", "m
 hint-free pass, sets the hints (argmax); the row is named ``object_<hints>`` and adds
 ``proposer_hint_rate`` (limb decisions that gave a hint).
 
+A depth student plays the object mode with a ``goal`` (``condition.GOAL_STYLES``): the
+dense goals ("object"), the countdown goals ("object_sparse") or one goal at the clip's
+last frame ("object_final", what a user's click or an agent's order gives); ``_free``
+hides the orientation ("object_final_free"). Its camera is clean (no noise, the nominal
+latency). ``goal_turn`` turns the goals by an extra angle about the vertical: a policy
+that reads the orientation from the goal cloud turns the object with it.
+
+Besides following the reference in time, every student row scores where the object ends
+(the clip's last scored frame, against the reference there, turned by ``goal_turn``):
+
+  goal_position_rate  the object within 0.2 m, the robot not fallen
+  goal_pose_rate      and its remaining turn about the vertical within 30 degrees
+  goal_pos_err_m, goal_yaw_err_deg   the clip means
+  goal_turn_ratio     over the clips that ask for a turn of at least 30 degrees: the turn
+                      made in the asked direction over the turn asked (sums over clips)
+
 ``run_student(..., gate=KeyframeGate(...))`` gates the planner's keyframes on
 completion (``supermimic.student.condition.KeyframeGate``) and adds per clip
 ``gate_*`` fields and per group ``gate/*`` scalars (``summarize_gate``).
@@ -26,8 +42,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from mjlab.utils.lab_api.math import quat_inv, quat_mul
 
-from supermimic.hoi.evaluate import EVAL_SEED, HoiEvaluator
+from supermimic.hoi.evaluate import EVAL_SEED, OBJECT_POS_FAIL_M, HoiEvaluator
 from supermimic.student.condition import (
   GATE_STATS,
   KEYFRAME_RULES,
@@ -37,6 +54,9 @@ from supermimic.student.condition import (
   StudentInputs,
   StudentInputsCfg,
 )
+from supermimic.student.perception import yaw_twist
+
+GOAL_YAW_DEG = 30.0
 
 if TYPE_CHECKING:
   from supermimic.student.model import FlowStudent
@@ -75,12 +95,13 @@ class StudentEvaluator(HoiEvaluator):
   @torch.inference_mode()
   def run_student(
     self, student: FlowStudent, mode: int, gate: KeyframeGate | None = None, noise_scale: float = 0.0,
-    hints: str = "none",
+    hints: str = "none", goal: str = "dense", goal_turn: float = 0.0,
   ) -> dict:
     """Play every clip once in ``mode`` (0 dense, 1 vr3pt, 2 planner, 3 object), the planner's
     keyframes gated on completion when ``gate`` is given, each action sampled from
     ``noise_scale`` x N(0, I) flow init noise (0: the deterministic recipe), a contact
-    student's object mode with ``hints`` (module doc)."""
+    student's object mode with ``hints``, a depth student's with ``goal`` and an extra
+    ``goal_turn`` (rad) (module doc)."""
     import wandb
 
     from supermimic.student import model as M
@@ -88,7 +109,10 @@ class StudentEvaluator(HoiEvaluator):
     hinted = bool(student.cfg.contact_limbs) and mode == OBJECT
     if hints != "none" and not hinted:
       raise ValueError("hints need a contact student in object mode")
+    if (goal != "dense" or goal_turn) and not (student.cfg.depth and mode == OBJECT):
+      raise ValueError("goal styles need a depth student in object mode")
     name = MODES[mode] if hints == "none" else f"{MODES[mode]}_{hints}"
+    name = name if goal == "dense" else f"{MODES[mode]}_{goal}"
     source = None if not student.cfg.contact_limbs else ("external" if hints == "proposer" else hints)
 
     env, raw = self.env, self.env.unwrapped
@@ -98,7 +122,8 @@ class StudentEvaluator(HoiEvaluator):
     student.eval()
     inputs = StudentInputs(
       raw, self.inputs_cfg, student.cfg, self.shape_points, seed=EVAL_SEED + mode, forced_mode=mode, all_visible=True,
-      gate=gate, hints=source,
+      gate=gate, hints=source, goal_style=goal.removesuffix("_free") if student.cfg.depth else None,
+      goal_oriented=not goal.endswith("_free") if student.cfg.depth else None, goal_turn=goal_turn,
     )  # fmt: skip
     decisions = torch.zeros((), device=raw.device)
     given = torch.zeros((), device=raw.device)
@@ -109,6 +134,8 @@ class StudentEvaluator(HoiEvaluator):
     diverged = torch.zeros_like(active)
     rec = {k: [] for k in (*self._diagnostics(), "pelvis_drop_m", "ref_time_s", "valid")}
     origins = raw.scene.env_origins
+    start_quat = obj.data.root_link_quat_w.clone()
+    end = {k: torch.full((n,), torch.nan, device=raw.device) for k in ("pos_err", "yaw_err", "asked", "turned")}
     steps = self.max_steps
     if gate is not None:
       # Each hold replays at most rewind_s; keyframes come at least the rule's shortest interval apart.
@@ -135,14 +162,25 @@ class StudentEvaluator(HoiEvaluator):
       diverged |= active & ~finite
       valid = active & ~dones.bool() & finite
       self._record(rec, valid, robot, obj, origins)
+      t, now = self.cmd.time_steps, obj.data.root_link_quat_w
+      ref = self.cmd.lib.object_quat_w[t]
+      state = {
+        "pos_err": (obj.data.root_link_pos_w - origins - self.cmd.lib.object_pos_w[t]).norm(dim=-1),
+        "yaw_err": _wrap(yaw_twist(quat_mul(ref, quat_inv(now))) + goal_turn),
+        "asked": _wrap(yaw_twist(quat_mul(ref, quat_inv(start_quat))) + goal_turn),
+        "turned": yaw_twist(quat_mul(now, quat_inv(start_quat))),
+      }
+      end = {k: torch.where(valid, state[k], v) for k, v in end.items()}
       if gate is not None:  # a world that just ended keeps its counters until its next observe()
         ended = active & ~valid
         for k in GATE_STATS:
           stats[k] = torch.where(ended, inputs.gate_state.stats[k], stats[k])
       active &= valid
     student.train(was_training)
+    fields = _goal_fields({k: v.cpu().numpy() for k, v in end.items()})
     if gate is None:
-      row = _rename(self._report(rec, diverged.cpu().numpy(), wandb), name)
+      row = self._report(rec, diverged.cpu().numpy(), wandb, fields)
+      row = _rename(row | {f"Eval/{k}": v for k, v in summarize_goal(self.last_clips).items()}, name)
       if hints == "proposer":
         row[f"Eval/{name}/all/proposer_hint_rate"] = float(given / decisions.clamp(min=1))
       return row
@@ -150,8 +188,10 @@ class StudentEvaluator(HoiEvaluator):
       stats[k] = torch.where(active, inputs.gate_state.stats[k], stats[k])
     scored = torch.stack(rec["valid"]).sum(0).cpu().numpy()
     extra = _gate_fields({k: v.cpu().numpy() for k, v in stats.items()}, scored, self.clip_frames - self.start_frame)
+    extra = [a | b for a, b in zip(extra, fields, strict=True)]
     row = self._report(rec, diverged.cpu().numpy(), wandb, extra)
     row |= {f"Eval/{k}": v for k, v in summarize_gate(self.last_clips).items()}
+    row |= {f"Eval/{k}": v for k, v in summarize_goal(self.last_clips).items()}
     return _rename(row, name)
 
   @staticmethod
@@ -159,6 +199,48 @@ class StudentEvaluator(HoiEvaluator):
     from supermimic.hoi.evaluate import DIAGNOSTICS
 
     return DIAGNOSTICS
+
+
+def _wrap(angle: torch.Tensor) -> torch.Tensor:
+  return torch.remainder(angle + torch.pi, 2 * torch.pi) - torch.pi
+
+
+def _goal_fields(end: dict[str, np.ndarray]) -> list[dict]:
+  """Per clip, from the last scored frame: the object's distance to the goal, its remaining
+  turn about the vertical, and the turns asked and made since the start (degrees)."""
+  return [
+    {
+      "goal_pos_err_m": float(end["pos_err"][c]), "goal_yaw_err_deg": float(np.degrees(abs(end["yaw_err"][c]))),
+      "goal_asked_deg": float(np.degrees(end["asked"][c])), "goal_turned_deg": float(np.degrees(end["turned"][c])),
+    }
+    for c in range(len(end["pos_err"]))
+  ]  # fmt: skip
+
+
+def summarize_goal(clips: list[dict]) -> dict[str, float]:
+  """``<group>/goal_*`` over the scored clips (module doc; groups as ``summarize``). A clip
+  that diverged at once has no last frame: it misses its goal and stays out of the means."""
+  groups: dict[str, list[dict]] = {"all": clips}
+  for c in clips:
+    groups.setdefault(c["type"], []).append(c)
+    groups.setdefault(c["kind"], []).append(c)
+  out: dict[str, float] = {}
+  for g, all_cs in groups.items():
+    cs = [c for c in all_cs if c["scored"]]
+    if not cs:
+      continue
+    at = [c["goal_pos_err_m"] <= OBJECT_POS_FAIL_M and not c["fell"] for c in cs]
+    out[f"{g}/goal_position_rate"] = float(np.mean(at))
+    out[f"{g}/goal_pose_rate"] = float(np.mean([a and c["goal_yaw_err_deg"] <= GOAL_YAW_DEG for a, c in zip(at, cs)]))
+    ended = [c for c in cs if np.isfinite(c["goal_pos_err_m"])]
+    if ended:
+      out[f"{g}/goal_pos_err_m"] = float(np.mean([c["goal_pos_err_m"] for c in ended]))
+      out[f"{g}/goal_yaw_err_deg"] = float(np.mean([c["goal_yaw_err_deg"] for c in ended]))
+    turning = [c for c in ended if abs(c["goal_asked_deg"]) >= GOAL_YAW_DEG]
+    if turning:
+      made = sum(c["goal_turned_deg"] * np.sign(c["goal_asked_deg"]) for c in turning)
+      out[f"{g}/goal_turn_ratio"] = float(made / sum(abs(c["goal_asked_deg"]) for c in turning))
+  return out
 
 
 GATE_FIELDS = (
@@ -222,6 +304,12 @@ def summary(row: dict, name: str) -> str:
     f"object {row.get(f'{g}/object_pose_pass_rate', np.nan):.2f}, fell {row.get(f'{g}/fell_rate', np.nan):.2f}, "
     f"body err {row.get(f'{g}/body_err_m/mean', np.nan):.3f} m, "
     f"object err {row.get(f'{g}/object_pos_err_m/mean', np.nan):.3f} m"
+  ) + (
+    f", at the goal {row[f'{g}/goal_position_rate'] * clips:.0f}/{clips:.0f}, turned too "
+    f"{row[f'{g}/goal_pose_rate'] * clips:.0f}/{clips:.0f}, yaw err {row.get(f'{g}/goal_yaw_err_deg', np.nan):.0f} deg, "
+    f"turn ratio {row.get(f'{g}/goal_turn_ratio', np.nan):.2f}"
+    if f"{g}/goal_position_rate" in row
+    else ""
   ) + (
     f", gate: completed {row[f'{g}/gate/completed_rate'] * clips:.0f}/{clips:.0f}, clean "
     f"{row[f'{g}/gate/clean_rate'] * clips:.0f}/{clips:.0f}, keyframes reached {row[f'{g}/gate/keyframe_reach_rate']:.2f} "

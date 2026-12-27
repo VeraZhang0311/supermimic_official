@@ -19,6 +19,13 @@ proposer's loss on the hint-free object-mode samples (``FlowStudent.loss``) and 
 evaluated in object mode once per ``eval_hints`` source: without hints, with the
 oracle's, and with its own proposer's.
 
+The depth student (``object_repr = "depth"``, the default since 2026-12-22) sees the
+object through the simulated head camera (``perception``) and gets its object goals as
+goal clouds (``goal``); it logs the ``perception/`` and ``goal/`` statistics and is
+evaluated in object mode once per ``eval_goals``: the dense goals ("object"), the
+countdown goals ("object_sparse"), one goal at the clip's end ("object_final") and the
+same without its orientation ("object_final_free").
+
 The student's input normalizers record the collected observations until
 ``norm_freeze_iteration``. Resets follow the env's ``ReturnSampler`` on the env
 rewards (low-return bins more often), as the teacher's training did.
@@ -75,6 +82,11 @@ EVAL_DASHBOARD = {
   "body_err_m": "body_err_m/mean",
   "object_pos_err_m": "object_pos_err_m/mean",
   "proposer_hint_rate": "proposer_hint_rate",
+  "goal_position_rate": "goal_position_rate",
+  "goal_pose_rate": "goal_pose_rate",
+  "goal_pos_err_m": "goal_pos_err_m",
+  "goal_yaw_err_deg": "goal_yaw_err_deg",
+  "goal_turn_ratio": "goal_turn_ratio",
 }
 PROPOSER_DASHBOARD = ("proposer_time_acc", "proposer_point_hit", "proposer_time_ce", "proposer_point_ce")
 
@@ -90,13 +102,20 @@ def eval_dashboard(row: dict, name: str) -> dict[str, float]:
 
 
 def _model_cfg() -> M.StudentModelCfg:
-  """The current recipe: the released architecture with the object goal tokens, the
-  object as surface points in the torso frame and contact hints (blueprint v2)."""
-  return M.StudentModelCfg(object_goal_steps=len(OBJECT_GOAL_FRAMES), object_repr="points", contact_limbs=len(M.LIMBS))
+  """The current recipe: the deployable depth student (2026-12-22): the object goal
+  tokens (goal clouds), the object as the head camera sees it, no planner keyframes."""
+  return M.StudentModelCfg(
+    object_goal_steps=len(OBJECT_GOAL_FRAMES), object_repr="depth", use_shape=False, keyframe_history=0
+  )
+
+
+def _inputs_cfg() -> StudentInputsCfg:
+  return StudentInputsCfg(keyframe_history=0)
 
 
 def eval_name(mode: int, hints: str = "none") -> str:
-  """``object`` without hints, ``object_<source>`` with them (``object_oracle`` ...)."""
+  """``object`` without hints, ``object_<source>`` with them (``object_oracle`` ...); a
+  depth student's other goals likewise (``object_sparse``, ``object_final`` ...)."""
   return MODES[mode] if hints == "none" else f"{MODES[mode]}_{hints}"
 
 
@@ -113,7 +132,7 @@ class DaggerCfg:
   eval_library: str | None = None
   teacher: TeacherCfg = field(default_factory=TeacherCfg)
   model: M.StudentModelCfg = field(default_factory=_model_cfg)
-  inputs: StudentInputsCfg = field(default_factory=StudentInputsCfg)
+  inputs: StudentInputsCfg = field(default_factory=_inputs_cfg)
 
   physics: str = "hw3"
   action_contract: str = "mjlab"
@@ -153,6 +172,9 @@ class DaggerCfg:
   eval_hints: tuple[str, ...] = ("none", "oracle", "proposer")
   """Hint sources of the object-mode evaluation (contact students): "none", "oracle",
   "mirror", "proposer"."""
+  eval_goals: tuple[str, ...] = ("dense", "sparse", "final", "final_free")
+  """Goals of the object-mode evaluation (depth students): ``condition.GOAL_STYLES``, with
+  ``_free`` without the orientation."""
   log_dir: str | None = None
   run_name: str | None = None
   wandb_project: str = "supermimic_hoi_dagger"
@@ -201,7 +223,11 @@ class DaggerRunner:
     self.eval_modes = [MODES.index(m) for m in cfg.eval_modes] if cfg.eval_modes else self.modes
     groups = cfg.inputs.shape_groups if cfg.inputs.noise else 1
     # (variants, groups, points, 3 | 6 with normals); group 0 is the deterministic set the evaluation uses.
-    self.shape_bank = library_shape_bank(cfg.train_library, cfg.model.object_points, groups, cfg.model.points).to(device)
+    # Depth: the camera's candidate surface points, one set per variant.
+    count = cfg.inputs.depth.candidates if cfg.model.depth else cfg.model.object_points
+    groups = 1 if cfg.model.depth else groups
+    normals = cfg.model.points or cfg.model.depth  # depth: the camera's facing test
+    self.shape_bank = library_shape_bank(cfg.train_library, count, groups, normals, outer=cfg.model.depth).to(device)
     self.student = M.FlowStudent(cfg.model).to(device)
     self.inputs = StudentInputs(self.raw, cfg.inputs, cfg.model, self.shape_bank, seed=cfg.seed)
     self.candidates = self.inputs.candidates
@@ -314,6 +340,9 @@ class DaggerRunner:
     err = stats["act_err"] / stats["act_n"].clamp(min=1)
     for i in self.modes:
       out[f"action_mse/{MODES[i]}"] = float(err[i])
+    if cfg.model.depth:
+      out.update(self.inputs.camera.pop_stats())
+      out.update(self.inputs.pop_goal_stats())
     if "hint_obj" in stats:
       obj = float(stats["hint_obj"].clamp(min=1))
       out["hint/shown_limbs"] = float(stats["hint_limbs"]) / obj
@@ -415,19 +444,27 @@ class DaggerRunner:
     for mode, hints in self.eval_runs():
       name = eval_name(mode, hints)
       t0 = time.time()
-      result = self.evaluator.run_student(self.student, mode, hints=hints)
+      if self.cfg.model.depth:
+        result = self.evaluator.run_student(self.student, mode, goal="dense" if hints == "none" else hints)
+      else:
+        result = self.evaluator.run_student(self.student, mode, hints=hints)
       row.update(result)
       print(f"[EVAL] iteration {self.iteration} {summary(result, name)} ({time.time() - t0:.0f} s)", flush=True)
     return row
 
   def eval_runs(self) -> list[tuple[int, str]]:
     """(mode, hint source) of each evaluation: the object mode once per ``eval_hints`` for
-    a contact student, every other mode (and object without hints) once."""
+    a contact student and once per ``eval_goals`` for a depth student (its goal in place
+    of the hint source, "none" the dense goals), every other mode once."""
     from supermimic.student.condition import OBJECT
 
     out = []
     for mode in self.eval_modes:
-      hints = self.cfg.eval_hints if mode == OBJECT and self.cfg.model.contact_limbs else ("none",)
+      hints = ("none",)
+      if mode == OBJECT and self.cfg.model.contact_limbs:
+        hints = self.cfg.eval_hints
+      elif mode == OBJECT and self.cfg.model.depth:
+        hints = tuple("none" if g == "dense" else g for g in self.cfg.eval_goals)
       out += [(mode, h) for h in hints]
     return out
 
@@ -492,6 +529,7 @@ class DaggerRunner:
           "train/mean_HOI_reward": mean["mean_HOI_reward"],
           **{f"train/{k}": mean[k] for k in PROPOSER_DASHBOARD if k in mean},
           **{f"train/{k}": v for k, v in mean.items() if k.startswith("hint/")},
+          **{k: v for k, v in mean.items() if k.startswith(("perception/", "goal/"))},
           "system/iteration_s": mean["time/collect_s"] + mean["time/update_s"],
           "system/GPU_MiB": _gpu_used_mib(self.device),
           **self._mode_metrics(),

@@ -11,6 +11,10 @@ With ``normals=True`` every point also carries the outward unit normal of the hu
 face it was sampled on (columns 3:6); the points chosen are the same either way.
 FPS order matters to the student: the first ``m`` points of a set are themselves
 an ``m``-point farthest-point sample (patch centres, keypoints).
+
+``outer=True`` (the simulated camera's candidates) also drops the hull faces where two
+hulls of the decomposition meet: they lie inside the object and no camera sees them
+(43 % of the large box's points, 19 % of the suitcase's).
 """
 
 from __future__ import annotations
@@ -22,6 +26,11 @@ import torch
 
 from supermimic.hoi.assets import _read_obj
 from supermimic.hoi.library import read_variants
+
+
+SEAM_M = 0.002
+"""A face point is on a seam when the point this far outside its face is in another hull
+(on all eight objects the same points as those with no free direction, 2026-12-27)."""
 
 
 def _hull(path: str) -> tuple[np.ndarray, np.ndarray]:
@@ -41,10 +50,11 @@ def _planes(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def union_surface_points(
-  hull_files: list[str], samples: int = 20000, seed: int = 0, normals: bool = False
+  hull_files: list[str], samples: int = 20000, seed: int = 0, normals: bool = False, outer: bool = False
 ) -> np.ndarray:
   """Area-weighted samples on the surface of the hulls' union, ``(M, 3)``; with
-  ``normals`` ``(M, 6)``, each point's hull-face outward normal in columns 3:6."""
+  ``normals`` ``(M, 6)``, each point's hull-face outward normal in columns 3:6; with
+  ``outer`` without the seams between hulls (module doc)."""
   rng = np.random.default_rng(seed)
   hulls = [_hull(p) for p in hull_files]
   planes = [_planes(v, f) for v, f in hulls]
@@ -61,13 +71,18 @@ def union_surface_points(
   for i, (n, d) in enumerate(planes):
     inside = ((pts @ n.T - d) < -1e-4).all(1)
     inside_other |= inside & (owner[pick] != i)
-  if not normals:
+  if not normals and not outer:
     return pts[~inside_other]
   centroid = np.stack([v.mean(0) for v, _ in hulls])[owner[pick]]
   nrm = cross[pick] / np.linalg.norm(cross[pick], axis=1, keepdims=True)
   outward = ((t[:, 0] - centroid) * nrm).sum(1) >= 0  # convex hull: the face points away from its centroid
   nrm = np.where(outward[:, None], nrm, -nrm)
-  return np.concatenate([pts, nrm], axis=1)[~inside_other]
+  keep = ~inside_other
+  if outer:
+    off = pts + SEAM_M * nrm
+    for i, (n, d) in enumerate(planes):
+      keep &= ~(((off @ n.T - d) < 0).all(1) & (owner[pick] != i))
+  return (np.concatenate([pts, nrm], axis=1) if normals else pts)[keep]
 
 
 def farthest_point_sample(points: torch.Tensor, count: int = 128, start: int | None = None) -> torch.Tensor:
@@ -99,20 +114,25 @@ def library_shape_points(library: str | Path, count: int = 128) -> torch.Tensor:
   return library_shape_bank(library, count, groups=1)[:, 0]
 
 
-def shape_point_sets(hull_files: list[str], count: int = 128, groups: int = 1, normals: bool = False) -> torch.Tensor:
+def shape_point_sets(
+  hull_files: list[str], count: int = 128, groups: int = 1, normals: bool = False, outer: bool = False
+) -> torch.Tensor:
   """``(groups, count, 3)`` (``normals``: ``(groups, count, 6)``) FPS point sets of one
   object. Set 0 is the deterministic one (surface sample seed 0, FPS from the point
   farthest from the centroid); set g >= 1 takes the surface sample of seed g and starts
   its FPS at a random point."""
   sets = []
   for g in range(groups):
-    surface = torch.from_numpy(union_surface_points(list(hull_files), seed=g, normals=normals))
+    surface = torch.from_numpy(union_surface_points(list(hull_files), seed=g, normals=normals, outer=outer))
     start = None if g == 0 else int(np.random.default_rng(10_000 + g).integers(1 << 30))
     sets.append(farthest_point_sample(surface, count, start))
   return torch.stack(sets)
 
 
-def library_shape_bank(library: str | Path, count: int = 128, groups: int = 1, normals: bool = False) -> torch.Tensor:
+def library_shape_bank(
+  library: str | Path, count: int = 128, groups: int = 1, normals: bool = False, outer: bool = False
+) -> torch.Tensor:
   """``(num_variants, groups, count, 3 | 6)``: ``shape_point_sets`` of every variant, in
   the library's variant order."""
-  return torch.stack([shape_point_sets(list(v.hull_files), count, groups, normals) for v in read_variants(library)])
+  sets = [shape_point_sets(list(v.hull_files), count, groups, normals, outer) for v in read_variants(library)]
+  return torch.stack(sets)

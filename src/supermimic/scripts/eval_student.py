@@ -9,6 +9,10 @@ scalars and per-clip verdicts / errors, as ``repeat_eval.py`` writes for the tea
 ``--hints none,oracle,proposer`` plays a contact student's object mode once per hint
 source (``supermimic.student.evaluate``); lines carry ``hints``.
 
+``--goals dense,sparse,final,final_free`` plays a depth student's object mode once per
+goal and ``--goal-turn-deg A`` turns its goals by A degrees more; lines carry ``goal``,
+``goal_turn_deg`` and the per-clip ``goal_*`` lists.
+
 ``--gate-max-holds N`` gates the planner's keyframes on completion
 (``supermimic.student.condition.KeyframeGate``; N = 0 only measures) and adds the
 ``gate`` settings and per-clip ``gate_*`` lists to each line.
@@ -18,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -42,7 +47,7 @@ def _record(row: dict, name: str) -> dict:
     "object_pos_err": [err(c["object_pos_err_m/mean"]) for c in clips],
     "object_ori_err": [err(c["object_ori_err_deg/mean"]) for c in clips],
     "hand_err": [(err(c["left_hand_err_m/mean"]) + err(c["right_hand_err_m/mean"])) / 2 for c in clips],
-    **{k: [c[k] for c in clips] for k in clips[0] if k.startswith("gate_")},
+    **{k: [c[k] for c in clips] for k in clips[0] if k.startswith(("gate_", "goal_"))},
   }
 
 
@@ -63,6 +68,8 @@ def main() -> None:
   ap.add_argument("--init-noise-scale", type=float, default=0.0, help="flow init noise x N(0, I); 0 = deterministic")
   ap.add_argument("--denoise-steps", type=int, help="Euler steps of the flow sampler (default: the checkpoint's)")
   ap.add_argument("--hints", default="none,oracle,proposer", help="object-mode hint sources of contact students")
+  ap.add_argument("--goals", default="dense,sparse,final,final_free", help="object-mode goals of depth students")
+  ap.add_argument("--goal-turn-deg", type=float, default=0.0, help="extra turn of a depth student's object goals")
   ap.add_argument("students", nargs="*")
   args = ap.parse_args()
 
@@ -95,18 +102,20 @@ def main() -> None:
     student = load_student(path, device)
     if args.denoise_steps:
       student.cfg.num_denoise_steps = args.denoise_steps
-    runs = [
-      (mode, hint)
-      for mode in modes
-      for hint in (args.hints.split(",") if mode == OBJECT and student.cfg.contact_limbs else ["none"])
-    ]
-    for mode, hint in runs:
-      name = eval_name(mode, hint)
+    hints = args.hints.split(",") if student.cfg.contact_limbs else ["none"]
+    goals = args.goals.split(",") if student.cfg.depth else ["dense"]
+    runs = [(m, h, g) for m in modes for h in (hints if m == OBJECT else ["none"]) for g in (goals if m == OBJECT else ["dense"])]
+    for mode, hint, goal in runs:
+      name = eval_name(mode, hint if goal == "dense" else goal)
+      turn = args.goal_turn_deg if mode == OBJECT and student.cfg.depth else 0.0
       for rep in range(args.repeats):
         t0 = time.time()
-        row = ev.run_student(student, mode, gate, args.init_noise_scale, hints=hint)
+        row = ev.run_student(
+          student, mode, gate, args.init_noise_scale, hints=hint, goal=goal, goal_turn=math.radians(turn)
+        )
         rec = {"ckpt": path, "mode": MODES[mode], "hints": hint, "rep": rep, "init_noise_scale": args.init_noise_scale}
         rec["denoise_steps"] = student.cfg.num_denoise_steps
+        rec |= {"goal": goal, "goal_turn_deg": turn}
         rec |= _record(row, name)
         if gate is not None:
           rec["gate"] = vars(gate)
