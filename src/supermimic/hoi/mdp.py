@@ -199,10 +199,12 @@ def bad_object(env: ManagerBasedRlEnv, task: terms.HoiTaskCfg, command_name: str
   return (_step_terms(env, task, command_name).get()["termination"] > 1.0).any(dim=-1)
 
 
-def nonfinite_state(env: ManagerBasedRlEnv, entity_name: str = "object") -> torch.Tensor:
-  """End episodes whose robot or object state diverged, before they reach the replay."""
+def nonfinite_state(env: ManagerBasedRlEnv, entity_name: str | None = "object") -> torch.Tensor:
+  """End episodes whose robot (or object, unless ``entity_name`` is None) state diverged,
+  before they reach the replay."""
   robot = env.scene["robot"].data
-  obj = env.scene[entity_name].data
-  parts = [robot.root_link_pos_w, robot.root_link_lin_vel_w, robot.joint_pos, robot.joint_vel,
-           obj.root_link_pos_w, obj.root_link_lin_vel_w, obj.root_link_ang_vel_w]
+  parts = [robot.root_link_pos_w, robot.root_link_lin_vel_w, robot.joint_pos, robot.joint_vel]
+  if entity_name is not None:
+    obj = env.scene[entity_name].data
+    parts += [obj.root_link_pos_w, obj.root_link_lin_vel_w, obj.root_link_ang_vel_w]
   return ~torch.stack([torch.isfinite(p).all(dim=-1) for p in parts], dim=-1).all(dim=-1)

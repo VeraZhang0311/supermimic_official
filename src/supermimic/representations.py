@@ -66,6 +66,11 @@ def create_representation(
   if name == "gencoord":
     num_joints = infer_num_joints_from_state_dim(full_state_dim)
     rep: StateRepresentation = GenCoordRepresentation(num_joints, default_joint_pos)
+  elif name == "loco_gencoord":
+    from supermimic.loco.representation import LocoGenCoordRepresentation
+
+    num_joints = infer_num_joints_from_state_dim(full_state_dim)
+    rep = LocoGenCoordRepresentation(num_joints, default_joint_pos)
   elif name == "hoi_gencoord":
     from supermimic.hoi.representation import HoiGenCoordRepresentation
 

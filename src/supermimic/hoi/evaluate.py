@@ -256,6 +256,15 @@ class HoiEvaluator:
       out.append({"clip": names[c], "type": variants[clip_variant[c]].type, "kind": kind})
     return out
 
+  @staticmethod
+  def headline(row: dict) -> str:
+    """The evaluation's line in the job log."""
+    return (
+      f"pass rate body {row['Eval/all/phc_pass_rate']:.2f}, "
+      f"object {row['Eval/all/object_pose_pass_rate']:.2f}, both {row['Eval/all/body_and_object_pose_pass_rate']:.2f}, "
+      f"fell {row['Eval/all/fell_rate']:.2f}"
+    )
+
   def _actor(self):
     learner = self.runner.policy_learner
     ema = getattr(learner, "ema_actor", None)

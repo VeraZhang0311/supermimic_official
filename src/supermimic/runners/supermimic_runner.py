@@ -110,7 +110,8 @@ class SuperMimicRunnerCfg:
   ('return' drives mjlab's 'external' mode)."""
   return_sampler: ReturnSamplerCfg = field(default_factory=ReturnSamplerCfg)
   eval_motion_file: str | None = None
-  """Held-out HOI library played in-process by ``supermimic.hoi.evaluate`` every
+  """Held-out library played in-process by ``supermimic.hoi.evaluate`` (locomotion
+  task: ``supermimic.loco.evaluate``) every
   ``eval_interval`` logged iterations (results under ``Eval/`` on W&B)."""
   eval_interval: int = 2000
   keep_eval_checkpoints: bool = True
@@ -118,7 +119,7 @@ class SuperMimicRunnerCfg:
   iter_<iteration>`` (about 120 MB each for HOI) and on W&B as the ``model``
   artifact version aliased ``eval-<iteration>``, which the pruning keeps."""
   hoi_physics: Literal["mjlab", "hw3"] = "mjlab"
-  """HOI robot physics (``supermimic.hoi.env_cfg.configure_hoi_physics``): "mjlab" (mjlab's
+  """HOI and locomotion robot physics (``supermimic.hoi.env_cfg.configure_hoi_physics``): "mjlab" (mjlab's
   G1 actuators) or "hw3" (Fengqiao's lab G1: motor envelope, delay, joint friction, his
   action scale). train.py applies it to the env; the protected evaluation runs it nominal."""
   hoi_push: bool = False
@@ -343,10 +344,13 @@ class SuperMimicRunner:
     device: str = "cuda:0",
   ):
     from supermimic.hoi.env_cfg import is_hoi_env
+    from supermimic.loco.env_cfg import is_loco_env
 
     self.env = env
     self.is_hoi = is_hoi_env(env.unwrapped.cfg)
-    self.cfg = cfg = resolve_auto_cfg(cfg, self.is_hoi)
+    self.is_loco = is_loco_env(env.unwrapped.cfg)
+    # The locomotion teacher takes the HOI teacher's defaults.
+    self.cfg = cfg = resolve_auto_cfg(cfg, self.is_hoi or self.is_loco)
     self.task_id = task_id
     self.registry_name = registry_name
     self.device = device
@@ -362,11 +366,13 @@ class SuperMimicRunner:
     )
     self.evaluator = None
     if cfg.eval_motion_file:
-      if not self.is_hoi:
-        raise ValueError("eval_motion_file is the HOI protected evaluation; this task is not HOI")
-      from supermimic.hoi.evaluate import HoiEvaluator
-
-      self.evaluator = HoiEvaluator(self, cfg.eval_motion_file)
+      if self.is_hoi:
+        from supermimic.hoi.evaluate import HoiEvaluator as Evaluator
+      elif self.is_loco:
+        from supermimic.loco.evaluate import LocoEvaluator as Evaluator
+      else:
+        raise ValueError("eval_motion_file is the protected evaluation of the HOI and locomotion tasks")
+      self.evaluator = Evaluator(self, cfg.eval_motion_file)
 
   def _init_common(self) -> None:
     wm = build_world_model(self.cfg, self.env, self.device)
@@ -899,11 +905,7 @@ class SuperMimicRunner:
     t0 = time.time()
     row = self.evaluator.run()
     wandb.log(row, step=log_count)
-    print(
-      f"[EVAL] iteration {log_count}: pass rate body {row['Eval/all/phc_pass_rate']:.2f}, "
-      f"object {row['Eval/all/object_pose_pass_rate']:.2f}, both {row['Eval/all/body_and_object_pose_pass_rate']:.2f}, "
-      f"fell {row['Eval/all/fell_rate']:.2f} ({time.time() - t0:.0f} s)"
-    )
+    print(f"[EVAL] iteration {log_count}: {self.evaluator.headline(row)} ({time.time() - t0:.0f} s)")
 
   def run(self) -> None:
     self._stop_requested = False

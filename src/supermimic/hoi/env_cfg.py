@@ -21,27 +21,10 @@ from supermimic.hoi.terms import HoiTaskCfg
 HOI_REWARD_PREFIX = "hoi_"
 
 
-def hoi_env_cfg(play: bool = False, task: HoiTaskCfg | None = None) -> ManagerBasedRlEnvCfg:
-  # Imported here: supermimic.tasks registers this task, so a module-level import
-  # is circular when this module is imported first.
-  from supermimic.tasks.env_cfgs import gencoord_env_cfg
-
-  task = task or HoiTaskCfg()
-  cfg = gencoord_env_cfg(play=play)
-  cfg.scene.entities = {"robot": get_g1_hoi_robot_cfg()}  # "object" added by configure_hoi_env
-
-  base = cfg.commands["motion"]
-  cmd = HoiMotionCommandCfg(**{f.name: getattr(base, f.name) for f in fields(base)})
-  # Small reset noise: mid-carry resets must not push the hands through the object.
-  cmd.pose_range = {"x": (-0.02, 0.02), "y": (-0.02, 0.02), "z": (-0.005, 0.005),
-                    "roll": (-0.05, 0.05), "pitch": (-0.05, 0.05), "yaw": (-0.05, 0.05)}
-  cmd.velocity_range = {k: (-0.1, 0.1) for k in ("x", "y", "z", "roll", "pitch", "yaw")}
-  cmd.joint_position_range = (-0.03, 0.03)
-  if play:
-    cmd.pose_range, cmd.velocity_range, cmd.joint_position_range = {}, {}, (0.0, 0.0)
-    cmd.sampling_mode, cmd.start_of_clip = "uniform", True
-  cfg.commands["motion"] = cmd
-
+def use_hoi_robot(cfg: ManagerBasedRlEnvCfg) -> None:
+  """The HOI robot and contact solver, shared by the HOI and the locomotion task;
+  ``configure_hoi_physics`` then picks the robot's motors and action scale."""
+  cfg.scene.entities = {"robot": get_g1_hoi_robot_cfg()}
   # Elliptic friction at impratio 10 (grip without slip) needs more Newton steps:
   # at the official 10, ~4% of substeps stop unconverged, mostly while holding the
   # object; at 20 none do, for ~2% more step time (tools/hoi/solver_check.py,
@@ -55,6 +38,28 @@ def hoi_env_cfg(play: bool = False, task: HoiTaskCfg | None = None) -> ManagerBa
   cfg.sim.njmax = 800
   # SuperMimic drops the self-collision reward; its contact sensor only costs time.
   cfg.scene.sensors = tuple(s for s in cfg.scene.sensors if s.name != "self_collision")
+
+
+def hoi_env_cfg(play: bool = False, task: HoiTaskCfg | None = None) -> ManagerBasedRlEnvCfg:
+  # Imported here: supermimic.tasks registers this task, so a module-level import
+  # is circular when this module is imported first.
+  from supermimic.tasks.env_cfgs import gencoord_env_cfg
+
+  task = task or HoiTaskCfg()
+  cfg = gencoord_env_cfg(play=play)
+  use_hoi_robot(cfg)  # "object" added by configure_hoi_env
+
+  base = cfg.commands["motion"]
+  cmd = HoiMotionCommandCfg(**{f.name: getattr(base, f.name) for f in fields(base)})
+  # Small reset noise: mid-carry resets must not push the hands through the object.
+  cmd.pose_range = {"x": (-0.02, 0.02), "y": (-0.02, 0.02), "z": (-0.005, 0.005),
+                    "roll": (-0.05, 0.05), "pitch": (-0.05, 0.05), "yaw": (-0.05, 0.05)}
+  cmd.velocity_range = {k: (-0.1, 0.1) for k in ("x", "y", "z", "roll", "pitch", "yaw")}
+  cmd.joint_position_range = (-0.03, 0.03)
+  if play:
+    cmd.pose_range, cmd.velocity_range, cmd.joint_position_range = {}, {}, (0.0, 0.0)
+    cmd.sampling_mode, cmd.start_of_clip = "uniform", True
+  cfg.commands["motion"] = cmd
 
   cfg.events["object_variant"] = EventTermCfg(
     mode="startup",
